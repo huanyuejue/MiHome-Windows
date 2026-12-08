@@ -249,6 +249,67 @@ class MijiaService:
             ))
         return sorted(result, key=lambda x: (x.home_name, x.room_name, x.name))
 
+    @_serialized
+    def device_locations(self) -> list[tuple[float, float, str]]:
+        """自己名下设备与家庭自带的经纬度候选，用于就近查天气：[(纬度, 经度, 名称)]。
+
+        坐标缺失、为 0 或超出合法范围的跳过；共享给我的设备不算（那是别人家的位置）。
+        取整到约 1 公里后相同的位置合并成一条，名称取其中优先级最高者：家庭名 > 小爱音箱 > 其他设备名。
+        排序与云端返回顺序无关：有小爱音箱的位置在前，其次设备 / 家庭数量多的在前，最后按名称。
+        """
+        try:
+            devices = self._api.get_devices_list()
+            homes = self._api.get_homes_list()
+        except Exception as exc:
+            raise _wrap_error(exc, "获取设备位置失败") from exc
+
+        def coord(item) -> tuple[float, float] | None:
+            try:
+                lat, lon = float(item.get("latitude") or 0), float(item.get("longitude") or 0)
+            except (TypeError, ValueError):
+                return None
+            if not (lat or lon) or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                return None
+            return lat, lon
+
+        groups: dict[tuple[float, float], dict] = {}
+        # (条目, 是否小爱音箱, 名称优先级：越小越优先)
+        items = ([(h, False, 0) for h in homes]
+                 + [(d, True, 1) for d in devices if "wifispeaker" in str(d.get("model", ""))]
+                 + [(d, False, 2) for d in devices if "wifispeaker" not in str(d.get("model", ""))])
+        for item, is_speaker, rank in items:
+            c = coord(item)
+            if c is None:
+                continue
+            g = groups.setdefault((round(c[0], 2), round(c[1], 2)),
+                                  {"coord": c, "n": 0, "speakers": 0, "rank": 99, "name": ""})
+            g["n"] += 1
+            g["speakers"] += is_speaker
+            name = str(item.get("name") or "")
+            if rank < g["rank"] or (rank == g["rank"] and name and (not g["name"] or name < g["name"])):  # 同级取名称最小者，保证确定
+                g["rank"], g["name"] = rank, name
+        ordered = sorted(groups.values(), key=lambda g: (-g["speakers"], -g["n"], g["name"]))
+        return [(g["coord"][0], g["coord"][1], g["name"]) for g in ordered]
+
+    # ---------- 摄像机 ----------
+
+    @_serialized
+    def cloud_request(self, uri: str, data: dict) -> Any:
+        """用当前登录态向米家云发一个签名请求（摄像机视频会话换密钥用）。"""
+        try:
+            return self._api._request(uri, data)
+        except Exception as exc:
+            raise _wrap_error(exc, "请求米家云失败") from exc
+
+    @_serialized
+    def local_ip(self, did: str) -> str:
+        """设备的局域网地址（云端记录的），没有则返回空串。"""
+        try:
+            devices = self._api.get_devices_list()
+        except Exception as exc:
+            raise _wrap_error(exc, "获取设备地址失败") from exc
+        return next((str(d.get("localip") or "") for d in devices if str(d.get("did")) == did), "")
+
     # ---------- 设备控制 ----------
 
     @_serialized

@@ -344,6 +344,8 @@ LICENSE                         # GPL-3.0 许可证
 | qtawesome | >=1.4 | Material Design 图标 |
 | numpy | - | SiliconUI 动画插值 |
 | typing_extensions | - | SiliconUI 在 Python 3.10 下所需的类型别名 |
+| av | >=14 | Touch 版摄像机：视频与 Opus 声音编解码 |
+| pycryptodome | - | Touch 版摄像机：会话加密 |
 
 ## 排查问题
 

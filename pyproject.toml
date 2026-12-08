@@ -23,6 +23,9 @@ dependencies = [
     "numpy",
     # SiliconUI 内置组件在 Python 3.10 下需要 Self / TypeAlias 类型别名
     "typing_extensions",
+    # Touch 版摄像机画面：视频 / Opus 解码与会话加密（pycryptodome 也是 mijiaAPI 的依赖）
+    "av>=14",
+    "pycryptodome",
 ]
 
 [tool.setuptools.packages.find]
