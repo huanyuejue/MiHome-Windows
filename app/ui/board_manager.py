@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.core import board_store
+from app.core.board_store import BG_TRANSPARENT
 from app.core.models import DeviceInfo
 from app.ui.check_box import SiCheckBox
 from app.ui.overlay_dialog import OverlayDialog
@@ -614,17 +615,23 @@ class BoardManagerDialog(OverlayDialog):
         title_row.addWidget(self._bg_hint)
         lay.addLayout(title_row)
 
-        # 控件行 1：跟随主题 / 自定义
+        # 控件行 1：跟随主题 / 透明 / 自定义
         self._bg_chips: list[QPushButton] = []
         # 索引 0 固定是「跟随主题」：refresh 时按它判断当前是否为自动模式
         auto = self._make_text_chip("跟随主题", "深浅色主题切换时挂件自动适配")
         auto.clicked.connect(lambda: self._choose_bg(None))
         self._bg_chips.append(auto)
+        # 透明背景独立记一份：不放进 _bg_chips（那里按索引对应预设色块）
+        self._bg_transparent_chip = self._make_text_chip(
+            "透明", "去掉面板底色，只保留半透明磨砂卡片，露出桌面壁纸")
+        self._bg_transparent_chip.clicked.connect(
+            lambda: self._choose_bg(BG_TRANSPARENT))
         custom = self._make_text_chip("自定义颜色", "打开取色器，选任意颜色")
         custom.clicked.connect(self._choose_custom_bg)
         mode_row = QHBoxLayout()
         mode_row.setSpacing(6)
         mode_row.addWidget(auto)
+        mode_row.addWidget(self._bg_transparent_chip)
         mode_row.addWidget(custom)
         mode_row.addStretch(1)
         lay.addLayout(mode_row)
@@ -680,20 +687,27 @@ class BoardManagerDialog(OverlayDialog):
         self.background_preview.emit(color)
 
     def _choose_custom_bg(self) -> None:
-        initial = QColor(self._bg) if self._bg else QColor(SiColors.WINDOW_BG)
+        # 透明背景不是具体颜色，打开取色器时用主题底色作初始值
+        initial = (QColor(self._bg)
+                   if self._bg and self._bg != BG_TRANSPARENT
+                   else QColor(SiColors.WINDOW_BG))
         picked = QColorDialog.getColor(initial, self, "选择挂件背景色")
         if picked.isValid():
             self._choose_bg(picked.name())
 
     def _refresh_bg_ui(self) -> None:
-        # 自动 + 预设色块按当前值勾选；自定义颜色时所有色块都不选中，
-        # 提示里显示具体色号（用户自己挑的颜色不在预设里）
+        # 自动 + 预设色块按当前值勾选；透明背景/自定义颜色时预设色块都不选中，
+        # 提示里显示"透明"或具体色号（用户自己挑的颜色不在预设里）
         current = (self._bg or "").lower()
         for chip in self._bg_chips:
             chip.setChecked(False)
+        self._bg_transparent_chip.setChecked(
+            self._bg == BG_TRANSPARENT)
         if self._bg is None:
             self._bg_chips[0].setChecked(True)
             self._bg_hint.setText("跟随主题")
+        elif self._bg == BG_TRANSPARENT:
+            self._bg_hint.setText("透明（露出壁纸）")
         else:
             for idx, (_label, color) in enumerate(_PRESET_BG, start=1):
                 if color.lower() == current:

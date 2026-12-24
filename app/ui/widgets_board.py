@@ -10,6 +10,7 @@
 窗口行为层（Board 独有，托盘窗口没有的部分）：
     常驻置顶   无边框 + WindowStaysOnTopHint + Tool，不占任务栏
     自由摆放   顶部拖拽区拖动窗口，位置与尺寸落盘恢复
+    拖动调宽   按住左右边缘留白横向拖动，像普通窗口一样改宽度
     透明度     0.30–1.00 无级调节，鼠标悬停时自动恢复不透明便于读取
     一键收起   折叠为一条 32px 细横条，每台设备一个状态点，点一下展开
     列数       单排最多 1–9 张卡片，改动即时重排
@@ -23,13 +24,22 @@ from PySide6.QtCore import (
     QEvent,
     QPoint,
     QPropertyAnimation,
+    QRect,
     QRectF,
     QSize,
     Qt,
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QPainter, QPainterPath
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QCursor,
+    QFont,
+    QGuiApplication,
+    QPainter,
+    QPainterPath,
+)
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -70,6 +80,30 @@ _DRAG_HANDLE_HEIGHT = 22
 _DRAG_THRESHOLD = 5
 # 面板上卡片拖拽排序的位移阈值（比窗口拖动大一点，避免点卡片时误排序）
 _REORDER_THRESHOLD = 8
+# 左右边缘热区宽（逻辑像素）：按住边缘可像普通窗口一样拖动改宽度。
+# 就是根面板左右各 _MARGIN(10px) 的留白条——卡片从 x=10 才开始、
+# 折叠条两端也各留 10px，热区落在按钮与卡片之外，不会抢走点击。
+_EDGE_GRIP = _MARGIN
+# 标题行里（标题文字显示时）与按钮组之间尽量保留的空白抓握区（逻辑像素）。
+# 窄挂件下标题文字会被隐藏，空白也不足时不再强留——此时标题行的每个
+# 工具按钮都支持「按住拖动 = 移动窗口、单击 = 按钮功能」，整行都能抓。
+_HANDLE_GRIP_MIN = 48
+# 最小宽度：与「单排 1 张卡片」的自动宽度一致（148 + 左右留白 20）。
+# 标题行 5 个 22px 按钮 + 分隔线 + 间距（实测 135px）加上根面板左右
+# 留白与边框正好放得下（需 157px），再窄按钮会被裁掉。
+_MIN_BOARD_WIDTH = _CARD_MIN_WIDTH + _MARGIN * 2
+
+# 贴边自动隐藏（类 QQ 贴边）：面板贴住屏幕左/右边缘后自动滑到屏幕外，
+# 只在屏幕边缘留一条细指示条；鼠标移到屏幕边缘对应高度时滑出来，
+# 移开鼠标一小会儿再缩回去。
+_EDGE_DOCK_TOL = 6           # 距屏幕可用区边缘多少像素内算“贴边”（吸附到边缘）
+_EDGE_PEEK_W = 6             # 隐藏时留在屏幕内的可见宽度（也是可命中条）
+_EDGE_TAB_W = 4              # 贴边指示条宽
+_EDGE_TAB_H = 56             # 贴边指示条高
+_EDGE_TRIGGER_W = 3          # 隐藏后鼠标进入屏幕边缘多少像素内触发滑出
+_EDGE_HIDE_DELAY_MS = 550    # 鼠标离开后多久自动缩回
+_EDGE_PEEK_POLL_MS = 60      # 隐藏时轮询鼠标位置，贴到屏幕边缘就滑出
+_EDGE_ANIM_MS = 170          # 滑出/缩回动画时长
 
 # 折叠横条里状态点的候选尺寸 (点径, 间距)：放不下就逐级缩小，再放不下改聚合条
 _DOT_STEPS = ((9, 5), (7, 4), (5, 3))
@@ -144,10 +178,16 @@ class _BoardPalette:
     """
 
     def __init__(self, bg: str | None):
+        # 透明背景：面板不铺底色，只留半透明磨砂的卡片/按钮，露出壁纸
+        self.is_transparent = bg == "transparent"
+        if self.is_transparent:
+            self._init_transparent()
+            return
         if bg is None:
             self.window_bg = SiColors.WINDOW_BG
             self.line = SiColors.LINE
             self.card = SiColors.CARD
+            self.card_border = SiColors.LINE
             self.card_hover = SiColors.CARD_HOVER
             self.card_border_hover = SiColors.CARD_BORDER_HOVER
             self.surface = SiColors.SURFACE
@@ -177,6 +217,7 @@ class _BoardPalette:
             self.surface = _mix(base, white, 0.14).name()
             self.btn_hover = _mix(base, white, 0.24).name()
             self.line = _solid(white, 0.14, base)
+            self.card_border = self.line
             self.scrollbar = _solid(white, 0.22, base)
             self.scrollbar_hover = _solid(white, 0.38, base)
             self.text_primary = "#f2f3f5"
@@ -194,6 +235,7 @@ class _BoardPalette:
             self.surface = _mix(base, black, 0.07).name()
             self.btn_hover = _mix(base, black, 0.13).name()
             self.line = _solid(black, 0.12, base)
+            self.card_border = self.line
             self.scrollbar = _solid(black, 0.22, base)
             self.scrollbar_hover = _solid(black, 0.36, base)
             self.text_primary = "#1a1b1f"
@@ -203,6 +245,56 @@ class _BoardPalette:
             self.offline_sub = _solid(black, 0.26, base)
             self.state_unknown_border = _solid(black, 0.30, base)
             self.state_off = _solid(black, 0.26, base)
+
+    def _init_transparent(self) -> None:
+        """透明背景 + 磨砂玻璃卡片（跟随当前主题明暗）。
+
+        面板本身不铺任何底色；但卡片/工具按钮必须留一层半透明底：
+        文字颜色仍按主题来（浅色主题深字、深色主题白字），没有底的话
+        直接压在任意壁纸上会看不清。玻璃 alpha 控制在 0.5–0.6，壁纸
+        仍透得出来；悬停时再加一点不透明度方便聚焦。
+        """
+        self.is_custom = True
+        self.window_bg = "transparent"
+        dark = QColor(SiColors.WINDOW_BG).lightnessF() < 0.5
+        if dark:
+            glass = QColor(18, 19, 23)
+            white = QColor(255, 255, 255)
+            self.card = _rgba(glass, 0.52)
+            self.card_hover = _rgba(glass, 0.70)
+            self.card_border = _rgba(white, 0.14)
+            self.card_border_hover = _rgba(white, 0.34)
+            self.surface = _rgba(glass, 0.48)
+            self.btn_hover = _rgba(white, 0.22)
+            self.line = _rgba(white, 0.16)
+            self.scrollbar = _rgba(white, 0.28)
+            self.scrollbar_hover = _rgba(white, 0.45)
+            self.text_primary = "#f4f5f7"
+            self.text_secondary = _rgba(white, 0.78)
+            self.text_muted = _rgba(white, 0.60)
+            self.offline_text = _rgba(white, 0.55)
+            self.offline_sub = _rgba(white, 0.48)
+            self.state_unknown_border = _rgba(white, 0.50)
+            self.state_off = _rgba(white, 0.40)
+        else:
+            glass = QColor(255, 255, 255)
+            black = QColor(0, 0, 0)
+            self.card = _rgba(glass, 0.58)
+            self.card_hover = _rgba(glass, 0.76)
+            self.card_border = _rgba(black, 0.10)
+            self.card_border_hover = _rgba(black, 0.26)
+            self.surface = _rgba(glass, 0.58)
+            self.btn_hover = _rgba(black, 0.10)
+            self.line = _rgba(black, 0.14)
+            self.scrollbar = _rgba(black, 0.28)
+            self.scrollbar_hover = _rgba(black, 0.45)
+            self.text_primary = "#17181c"
+            self.text_secondary = _rgba(black, 0.72)
+            self.text_muted = _rgba(black, 0.58)
+            self.offline_text = _rgba(black, 0.50)
+            self.offline_sub = _rgba(black, 0.45)
+            self.state_unknown_border = _rgba(black, 0.45)
+            self.state_off = _rgba(black, 0.35)
 
 
 def _qcolor(spec: str) -> QColor:
@@ -367,6 +459,8 @@ class WidgetsBoard(QWidget):
         self._locked: bool = board_store.get_locked()
         self._scene_cards: dict = {}
         self._columns: int = board_store.get_columns()
+        # 自定义宽度：拖左右边缘改出来的宽度；None = 按列数自动（默认）
+        self._custom_width: int | None = board_store.get_width()
         self._opacity: float = board_store.get_opacity()
         # 背景色：None = 跟随主题；否则是用户挑的固定色
         self._bg: str | None = board_store.get_bg()
@@ -387,12 +481,33 @@ class WidgetsBoard(QWidget):
         # 三块可拖区域的统一按下状态：窗口原点与"是否已越过拖拽阈值"
         self._press_origin: QPoint | None = None
         self._press_moved = False
+        # 左右边缘拖拽改宽度的状态：{"edge", "origin_x", "x", "w", "moved"}；None = 没在拖
+        self._resize_state: dict | None = None
+        # 按住标题行工具按钮拖动（移动窗口）的状态：{"origin", "press_origin", "moved"}
+        self._btn_drag_state: dict | None = None
+        # 贴边自动隐藏（类 QQ 贴边）
+        self._edge_hide_enabled: bool = board_store.get_edge_hide()
+        self._edge_side: str | None = None      # "left" / "right" / None
+        self._edge_geo: QRect | None = None     # 贴边时所在屏幕的可用区（隐藏期间沿用）
+        self._edge_hidden = False               # 当前是否缩在屏幕外（只留指示条）
+        self._edge_animating = False            # 滑出/缩回动画进行中：位置变化不落盘
+        self._edge_anim: QPropertyAnimation | None = None
+        # 当前网格实际排了几列（拖窄自动减列、拖宽自动恢复，见 _grid_columns）
+        self._grid_cols: int = 0
         # 位置/尺寸落盘防抖：拖动过程中每帧都写会拖慢窗口跟随
         # （_rebuild 也会用，必须先于首次 _rebuild 建好）
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(400)
         self._save_timer.timeout.connect(self._save_geometry)
+        # 贴边隐藏相关定时器：离开后延时缩回 / 隐藏时轮询鼠标是否贴到屏幕边缘
+        self._edge_hide_timer = QTimer(self)
+        self._edge_hide_timer.setSingleShot(True)
+        self._edge_hide_timer.setInterval(_EDGE_HIDE_DELAY_MS)
+        self._edge_hide_timer.timeout.connect(self._enter_edge_hidden)
+        self._edge_peek_timer = QTimer(self)
+        self._edge_peek_timer.setInterval(_EDGE_PEEK_POLL_MS)
+        self._edge_peek_timer.timeout.connect(self._poll_edge_peek)
         # 显式最小尺寸：窗口宽高全部由 _board_width/_board_height 计算，
         # 没有(也不允许)手动调整大小。不设的话 Qt 用缓存的 minimumSizeHint
         # 钳制 resize——内部控件清空后缓存不失效，单排 1 张的 148px 会被
@@ -411,13 +526,33 @@ class WidgetsBoard(QWidget):
 
     # ---------- 界面搭建 ----------
 
+    def _panel_css(self, name: str) -> str:
+        """根面板 / 折叠横条的外框样式。
+
+        普通模式铺主题底色 + 描边；透明背景模式下根面板完全透明（只
+        露壁纸，卡片自己带磨砂底），折叠横条保留一层玻璃底方便识别。
+        """
+        p = self._palette
+        if p.is_transparent:
+            if name == "boardPanel":
+                # 不能写 background: transparent —— Windows 的逐像素透明窗口
+                # （WA_TranslucentBackground）对 alpha=0 的像素直接跳过命中测试，
+                # 点击会穿透到桌面/下面的窗口：透明模式下左右边缘热区、标题行
+                # 空白全都收不到鼠标事件，用户表现为"拉不到边、拖不动"。
+                # 铺一层个位数 alpha 的隐形底（肉眼完全看不出，实际约 1.5%），
+                # 但足以让整块面板矩形都能接住鼠标。
+                return (f"QFrame#{name} {{ background: rgba(0, 0, 0, 2);"
+                        " border: none; }")
+            return (f"QFrame#{name} {{ background: {p.card};"
+                    f" border: 1px solid {p.card_border}; border-radius: 14px; }}")
+        return (f"QFrame#{name} {{ background: {p.window_bg};"
+                f" border: 1px solid {p.line}; border-radius: 14px; }}")
+
     def _build_ui(self) -> None:
         self._root = QFrame(self)
         self._root.setObjectName("boardPanel")
         self._root.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self._root.setStyleSheet(
-            f"QFrame#boardPanel {{ background: {self._palette.window_bg};"
-            f" border: 1px solid {self._palette.line}; border-radius: 14px; }}")
+        self._root.setStyleSheet(self._panel_css("boardPanel"))
         root_lay = QVBoxLayout(self._root)
         root_lay.setContentsMargins(_MARGIN, 8, _MARGIN, _BOTTOM_PAD)
         root_lay.setSpacing(6)
@@ -432,6 +567,9 @@ class WidgetsBoard(QWidget):
         handle.installEventFilter(self)
         # 面板空白处也可拖：只有 22px 把手太细，用户容易"抓不住"
         self._root.installEventFilter(self)
+        # 左右留白条兼作"拖动改宽度"的抓握区：要收到不按键的悬停 move
+        # 才能把光标换成左右双向箭头，因此开 mouse tracking
+        self._root.setMouseTracking(True)
         hl = QHBoxLayout(handle)
         hl.setContentsMargins(2, 0, 2, 0)
         hl.setSpacing(4)
@@ -439,14 +577,26 @@ class WidgetsBoard(QWidget):
         self._title = _FlexLabel(_BOARD_TITLE)
         self._title.setFont(QFont("Microsoft YaHei UI", 9, QFont.Weight.DemiBold))
         # 宽度按省略后的文本走：Ignored 会被布局压成 0 宽，标题直接看不见；
-        # 窄挂件（单排 1 张）放不下全名时由 _update_title 先省略
+        # 窄挂件放不下全名时由 _update_title 先省略，再窄就隐藏让位给抓握区
         self._title.setSizePolicy(
             QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         self._title.setStyleSheet(
             f"color: {self._palette.text_secondary}; background: transparent;")
-        self._title.setToolTip(f"{_BOARD_TITLE}（单击收起为细横条，拖动可移动）")
+        self._title.setToolTip(f"{_BOARD_TITLE}（单击收起为细横条，拖动可移动，拖左右边缘调整宽度）")
         hl.addWidget(self._title)
         hl.addStretch(1)
+
+        # 工具按钮统一放进容器：宽度由布局算（供 _update_title 精确算标题可用宽）
+        toolbar = QWidget(handle)
+        toolbar.setObjectName("boardToolbar")
+        toolbar.setStyleSheet("QWidget#boardToolbar { background: transparent; }")
+        toolbar.setCursor(Qt.CursorShape.OpenHandCursor)
+        # 按钮之间的缝属于容器，按下也要算拖窗口/单击收起，所以也挂事件过滤器
+        toolbar.installEventFilter(self)
+        self._toolbar = toolbar
+        tl = QHBoxLayout(toolbar)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.setSpacing(4)
 
         self._tool_buttons: list[QPushButton] = []
         # 锁定：状态开关，单独成组放最左；右侧三条是窗口动作。
@@ -454,27 +604,28 @@ class WidgetsBoard(QWidget):
         self._lock_toggle = self._make_tool_button(
             "mdi.lock", "锁定",
             lambda: self.set_locked(True))
-        hl.addWidget(self._lock_toggle)
+        tl.addWidget(self._lock_toggle)
         # 置顶：图钉开关，选中时主题色底；与锁定并排成"状态开关"组
         self._pin_toggle = self._make_tool_button(
             "mdi.pin-outline", "置顶", self._toggle_topmost)
-        hl.addWidget(self._pin_toggle)
-        self._tool_divider = QFrame(self._handle)
+        tl.addWidget(self._pin_toggle)
+        self._tool_divider = QFrame(toolbar)
         self._tool_divider.setFixedSize(1, 14)
-        hl.addSpacing(2)
-        hl.addWidget(self._tool_divider)
-        hl.addSpacing(2)
+        tl.addSpacing(2)
+        tl.addWidget(self._tool_divider)
+        tl.addSpacing(2)
         # 收起：向下箭头（折叠成横条）
         self._collapse_btn = self._make_tool_button(
             "mdi.chevron-down", "收起为细横条", self._collapse)
-        hl.addWidget(self._collapse_btn)
+        tl.addWidget(self._collapse_btn)
         # 管理：加号
         add_btn = self._make_tool_button(
             "mdi.plus", "管理挂件设备", self.manage_requested.emit)
-        hl.addWidget(add_btn)
+        tl.addWidget(add_btn)
         # 隐藏：叉号（收起窗口但保留状态，托盘菜单可再显示）
         hide_btn = self._make_tool_button("mdi.close", "隐藏挂件", self.hide_by_user)
-        hl.addWidget(hide_btn)
+        tl.addWidget(hide_btn)
+        hl.addWidget(toolbar)
         root_lay.addWidget(handle)
 
         # 卡片滚动区：设备多于一屏时纵向滚动
@@ -509,15 +660,15 @@ class WidgetsBoard(QWidget):
         self._bar = QFrame(self)
         self._bar.setObjectName("boardBar")
         self._bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self._bar.setStyleSheet(
-            f"QFrame#boardBar {{ background: {self._palette.window_bg};"
-            f" border: 1px solid {self._palette.line}; border-radius: 14px; }}")
+        self._bar.setStyleSheet(self._panel_css("boardBar"))
         self._bar.setFixedHeight(_COLLAPSE_HEIGHT)
         # 折叠态整条可拖拽移动；OpenHand 提示"能抓起来"
         self._bar.setCursor(Qt.CursorShape.OpenHandCursor)
         # 折叠横条同时承担两件事：拖动移动窗口、单击展开。
         # 靠位移阈值区分（见 eventFilter），否则一按就展开、永远拖不动
         self._bar.installEventFilter(self)
+        # 折叠条两端的留白同样可拖动改宽度（同 _root，需要悬停 move 换光标）
+        self._bar.setMouseTracking(True)
         bar_lay = QHBoxLayout(self._bar)
         bar_lay.setContentsMargins(10, 0, 10, 0)
         bar_lay.setSpacing(6)
@@ -573,6 +724,18 @@ class WidgetsBoard(QWidget):
         self._lock_btn.clicked.connect(lambda: self.set_locked(False))
         self._lock_btn.hide()
 
+        # 贴边隐藏时留在屏幕边缘的小指示条（子控件，不在布局里，跟随窗口
+        # 一起滑动；WA_TransparentForMouseEvents 不挡鼠标，触发靠窗口/轮询）
+        self._edge_tab = QFrame(self)
+        self._edge_tab.setObjectName("boardEdgeTab")
+        self._edge_tab.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._edge_tab.setFixedSize(_EDGE_TAB_W, _EDGE_TAB_H)
+        self._edge_tab.setStyleSheet(
+            f"QFrame#boardEdgeTab {{ background: {SiColors.THEME};"
+            f" border-radius: {_EDGE_TAB_W // 2}px; }}")
+        self._edge_tab.hide()
+
         # 上面各控件的初始样式用主题色兜底，这里统一按当前配色表覆盖一遍：
         # 用户若设过自定义背景色，构造完就是正确颜色，不会闪一下主题色
         self._apply_styles()
@@ -590,6 +753,8 @@ class WidgetsBoard(QWidget):
         btn.clicked.connect(on_click)
         # 图标色随主题变化，记住图标名供 retheme 重画
         btn._icon_name = icon
+        # 标成标题行工具按钮：eventFilter 里据此支持「按住拖动 = 移动窗口」
+        btn._board_tool_btn = True
         self._tool_buttons.append(btn)
         return btn
 
@@ -643,35 +808,74 @@ class WidgetsBoard(QWidget):
             max(geo.top(), geo.top() + 24), width, height
 
     def _apply_expanded_geometry(self) -> None:
+        width = self._board_width()
+        height = self._board_height()
         if self._expanded_geom is not None:
-            self.setGeometry(*self._expanded_geom)
-        self.resize(self._board_width(), self._board_height())
+            x, y = self._expanded_geom[0], self._expanded_geom[1]
+        else:
+            x, y = self.x(), self.y()
+        self.setGeometry(x, self._visible_y(y, height), width, height)
 
     def _board_width(self) -> int:
-        """按列数算卡片区总宽：卡片下限宽 + 间距 + 边距。
+        """卡片区总宽：自定义宽度优先，否则按列数自动算。
 
-        9 列在窄屏上会宽出桌面（窗口跑出屏幕就再也点不到），这里按屏幕
-        可用宽度收住——卡片本身是可压缩的，收窄后自动均分。
+        自动宽 = 卡片下限宽 + 间距 + 边距；9 列在窄屏上会宽出桌面（窗口
+        跑出屏幕就再也点不到），这里按屏幕可用宽度收住——卡片本身是
+        可压缩的，收窄后自动均分。
+
+        自定义宽度来自「按住左右边缘拖动」（落盘在 board.json 的 width），
+        同样受屏幕可用宽度约束，下限与单排 1 张一致。
         """
         # 单列与多列统一卡宽：单列再收窄会让窗口忽宽忽窄，卡片内容
         # 的最小宽也会反过来把窗口顶大（见 _rebuild 里的 setMinimumSize）
         unit = _CARD_MIN_WIDTH
         inner = unit * self._columns + _GRID_SPACING * (self._columns - 1)
         width = inner + _MARGIN * 2
+        if self._custom_width is not None:
+            width = max(_MIN_BOARD_WIDTH, int(self._custom_width))
         screen = QGuiApplication.primaryScreen()
         if screen is not None:
             width = min(width, max(320, screen.availableGeometry().width() - 16))
-        return width
+        # 再窄也要留住标题行抓握空白区（单列自动宽即最小宽 168）
+        return max(_MIN_BOARD_WIDTH, width)
+
+    def _grid_columns(self, width: int | None = None) -> int:
+        """按宽度实际能排下的列数：1..self._columns。
+
+        「单排最多放几张」只是上限。左右边缘把面板拖窄到放不下设定列数时，
+        必须自动减列换行（高度跟着加行）——否则卡片会被挤在同一行里互相
+        重叠，整个面板糊成一团（实测截图反馈）。拖宽回去自动恢复到设定列数。
+        """
+        w = self._board_width() if width is None else width
+        inner = w - _MARGIN * 2
+        fit = (inner + _GRID_SPACING) // (_CARD_MIN_WIDTH + _GRID_SPACING)
+        return max(1, min(self._columns, int(fit)))
+
+    def _visible_y(self, y: int, height: int) -> int:
+        """高度变化时把窗口纵向拉回屏幕可用区：底边超出就上移，顶边超出就下移。
+
+        挂件常贴在桌面底部，宽度拖窄后行数变多、窗口变高，如果顶边不动
+        就会长出屏幕底边（下面几行卡片点不到）。这里在需要时才整体上移，
+        不动位置时保持原样。
+        """
+        screen = QGuiApplication.screenAt(
+            QPoint(self.x() + 40, y + 10)) or QGuiApplication.primaryScreen()
+        if screen is None:
+            return y
+        geo = screen.availableGeometry()
+        return max(geo.top(), min(y, geo.bottom() + 1 - height))
 
     def _board_height(self) -> int:
         """按行数算窗口高度（与真实布局边距一致，否则会出现滚动条）。
 
         根面板：上边距 8 + 拖拽把手 22 + 把手与卡片区间距 6 + 下边距 6
         + 上下各 1px 边框；每行卡片 56，行间距 6（末行后无间距）。
+        行数按「当前宽度实际能排的列数」算：拖窄自动换行时高度跟着长。
         只留 1px 余量吸收舍入误差——留多了会在单排时变成底部一条空行
         （用户实测截图反馈）。设备多到超出屏幕可用高度时封顶，由滚动条接管。
         """
-        rows = max(1, -(-len(self._content_items()) // max(1, self._columns)))
+        cols = self._grid_columns()
+        rows = max(1, -(-len(self._content_items()) // max(1, cols)))
         body = rows * _CARD_HEIGHT + (rows - 1) * _GRID_SPACING
         # 上边距 8 + 标题栏（锁定后隐藏，22px + 间距 6）+ 下边距 6
         head = 8 + (0 if self._locked else _DRAG_HANDLE_HEIGHT + 6) + _BOTTOM_PAD
@@ -685,6 +889,295 @@ class WidgetsBoard(QWidget):
     def _save_geometry(self) -> None:
         if self._expanded_geom is not None:
             board_store.set_geometry(*self._expanded_geom)
+
+    def reset_width(self) -> None:
+        """清除拖动调出来的自定义宽度，回到按列数自动算的宽度。
+
+        右键菜单「恢复默认宽度」走这里；再次改列数也会自动让位（见 set_columns）。
+        """
+        if self._custom_width is None:
+            return
+        self._custom_width = None
+        board_store.set_width(None)
+        if self._collapsed:
+            self._clear_dots()
+            self.setMinimumSize(0, 0)
+            self.resize(self._board_width(), _COLLAPSE_HEIGHT)
+            self._sync_dots()
+            self._remember_geometry()
+            self._save_geometry()
+            self._sync_edge_dock()
+            return
+        self._rebuild()
+
+    # ---------- 贴边自动隐藏（类 QQ 贴边） ----------
+
+    def edge_hide_enabled(self) -> bool:
+        return self._edge_hide_enabled
+
+    def set_edge_hide(self, enabled: bool, *, persist: bool = True) -> None:
+        """开启/关闭贴边自动隐藏；关闭时若正缩在屏幕外先滑回原位。"""
+        enabled = bool(enabled)
+        if persist:
+            board_store.set_edge_hide(enabled)
+        if enabled == self._edge_hide_enabled:
+            if enabled and self._edge_side is None:
+                self._sync_edge_dock()
+            return
+        self._edge_hide_enabled = enabled
+        if enabled:
+            self._sync_edge_dock()
+            return
+        # 关闭：停掉所有贴边定时/动画；若正缩在屏外，先挪回贴边时的可见位置
+        self._edge_hide_timer.stop()
+        self._edge_peek_timer.stop()
+        self._cancel_edge_anim()
+        was_hidden = self._edge_hidden
+        self._edge_hidden = False
+        self._edge_animating = False
+        self._hide_edge_tab()
+        side, geo = self._edge_side, self._edge_geo
+        self._edge_side = None
+        self._edge_geo = None
+        if was_hidden and side is not None and geo is not None and self.isVisible():
+            self.move(self._edge_target_x(side, geo, hidden=False), self.y())
+        if self._expanded_geom is not None and not self._collapsed:
+            g = self.geometry()
+            self._expanded_geom = (g.x(), g.y(), g.width(), g.height())
+        self._save_geometry()
+        self._apply_z_order()
+
+    def _screen_available_geo(self) -> QRect:
+        screen = QGuiApplication.screenAt(QPoint(self.x() + 40, self.y() + 10))
+        if screen is None:
+            screen = QGuiApplication.screenAt(self.frameGeometry().center())
+        if screen is None:
+            screen = QGuiApplication.primaryScreen()
+        if screen is None:
+            return QRect(0, 0, 1920, 1080)
+        return QRect(screen.availableGeometry())
+
+    def _detect_edge_side(self) -> tuple[str | None, QRect]:
+        """当前是否贴住屏幕左/右边缘（允许略拖出屏外，按越界判定）。"""
+        geo = self._screen_available_geo()
+        if not self._edge_hide_enabled or self._edge_animating:
+            return None, geo
+        x, w = self.x(), self.width()
+        if x <= geo.left() + _EDGE_DOCK_TOL:
+            return "left", geo
+        if x + w >= geo.left() + geo.width() - _EDGE_DOCK_TOL:
+            return "right", geo
+        return None, geo
+
+    def _edge_target_x(self, side: str, geo: QRect, *, hidden: bool) -> int:
+        """贴边时完整可见的位置 / 隐藏（只留 _EDGE_PEEK_W）时的位置。"""
+        if side == "left":
+            return (geo.left() - self.width() + _EDGE_PEEK_W if hidden
+                    else geo.left())
+        return (geo.left() + geo.width() - _EDGE_PEEK_W if hidden
+                else geo.left() + geo.width() - self.width())
+
+    def _pointer_inside(self) -> bool:
+        if not self.isVisible():
+            return False
+        return self.frameGeometry().contains(QCursor.pos())
+
+    def _edge_drag_active(self) -> bool:
+        """正在拖窗口/改宽度/拖按钮/卡片排序时不做贴边缩回。"""
+        return any(st is not None for st in (
+            getattr(self, "_press_origin", None),
+            getattr(self, "_resize_state", None),
+            getattr(self, "_btn_drag_state", None),
+            getattr(self, "_reorder_state", None),
+        ))
+
+    def _sync_edge_dock(self) -> None:
+        """几何变化/拖动结束后重新判断贴边：贴边就吸附对齐并安排缩回，离边就解除。"""
+        if not self.isVisible() or not self._edge_hide_enabled:
+            return
+        if self._edge_hidden or self._edge_animating:
+            return
+        side, geo = self._detect_edge_side()
+        if side is None:
+            if self._edge_side is not None:
+                self._edge_side = None
+                self._edge_geo = None
+                self._edge_hide_timer.stop()
+                self._hide_edge_tab()
+                self._apply_z_order()
+            return
+        target_x = self._edge_target_x(side, geo, hidden=False)
+        self._edge_side = side
+        self._edge_geo = geo
+        if self.x() != target_x:
+            # 吸附这一步不算"用户拖动"，不触发 moveEvent 的落盘计时
+            self._edge_animating = True
+            self.move(target_x, self.y())
+            self._edge_animating = False
+        self._remember_geometry()
+        self._save_geometry()
+        self._raise_edge_topmost()
+        if self._pointer_inside() or self._edge_drag_active():
+            self._edge_hide_timer.stop()
+        else:
+            self._edge_hide_timer.start()
+
+    def _enter_edge_hidden(self, animate: bool = True) -> None:
+        """缩回屏幕外，只在屏幕边缘留指示条 + 细缝。"""
+        if not self._edge_hide_enabled or self._edge_hidden:
+            return
+        side, geo = self._edge_side, self._edge_geo
+        if side is None or geo is None:
+            side, geo = self._detect_edge_side()
+            if side is None:
+                return
+            self._edge_side, self._edge_geo = side, geo
+        if self._edge_drag_active() or self._pointer_inside():
+            # 还在操作 / 鼠标还在面板上：稍后再试（leaveEvent 也会重新计时）
+            self._edge_hide_timer.start()
+            return
+        self._edge_hidden = True
+        self._edge_hide_timer.stop()
+        self._raise_edge_topmost()
+        self._position_edge_tab(side, geo)
+        self._edge_tab.show()
+        self._edge_tab.raise_()
+        if not animate or not self.isVisible():
+            self._cancel_edge_anim()
+            self._edge_animating = False
+            self.move(self._edge_target_x(side, geo, hidden=True), self.y())
+            self._edge_peek_timer.start()
+            return
+        target = QPoint(self._edge_target_x(side, geo, hidden=True), self.y())
+
+        def done():
+            self._position_edge_tab(side, geo)
+            self._edge_peek_timer.start()
+
+        self._animate_edge(target, done)
+
+    def _show_from_edge(self, animate: bool = True) -> None:
+        """从屏幕边缘滑回完整可见位置。"""
+        if self._edge_side is None or self._edge_geo is None:
+            return
+        if not self._edge_hidden and not self._edge_animating:
+            if self._edge_hide_enabled and not self._pointer_inside():
+                self._edge_hide_timer.start()
+            return
+        self._edge_peek_timer.stop()
+        self._edge_hide_timer.stop()
+        self._edge_hidden = False
+        side, geo = self._edge_side, self._edge_geo
+        target = QPoint(self._edge_target_x(side, geo, hidden=False), self.y())
+        self._hide_edge_tab()
+        self._raise_edge_topmost()
+        if not animate or not self.isVisible():
+            self._cancel_edge_anim()
+            self._edge_animating = False
+            self.move(target)
+            self._remember_geometry()
+            self._save_geometry()
+            QTimer.singleShot(0, self._enforce_target_width)
+            return
+
+        def done():
+            self._remember_geometry()
+            self._save_geometry()
+            QTimer.singleShot(0, self._enforce_target_width)
+            if (self._edge_side is not None and self._edge_hide_enabled
+                    and not self._pointer_inside()):
+                self._edge_hide_timer.start()
+
+        self._animate_edge(target, done)
+
+    def _edge_trigger_hit(self, pos: QPoint) -> bool:
+        """隐藏状态下鼠标是否贴到了面板所在的屏幕边缘（纵向需在面板高度内）。"""
+        geo = self._edge_geo
+        if geo is None or self._edge_side is None:
+            return False
+        if not (self.y() - 4 <= pos.y() <= self.y() + self.height() + 4):
+            return False
+        if self._edge_side == "left":
+            return pos.x() <= geo.left() + _EDGE_TRIGGER_W
+        return pos.x() >= geo.left() + geo.width() - 1 - _EDGE_TRIGGER_W
+
+    def _poll_edge_peek(self) -> None:
+        """隐藏时轮询鼠标：贴到屏幕边缘对应高度就滑出（即使被别的窗口盖着）。"""
+        if not self._edge_hidden or not self._edge_hide_enabled:
+            return
+        if self._edge_side is None or self._edge_geo is None or self._edge_animating:
+            return
+        if self._edge_trigger_hit(QCursor.pos()):
+            self._show_from_edge()
+
+    def _cancel_edge_anim(self) -> None:
+        anim = getattr(self, "_edge_anim", None)
+        if anim is not None:
+            try:
+                anim.stop()
+            except Exception:
+                pass
+            self._edge_anim = None
+
+    def _animate_edge(self, target: QPoint, on_done) -> None:
+        self._cancel_edge_anim()
+        anim = QPropertyAnimation(self, b"pos", self)
+        anim.setDuration(_EDGE_ANIM_MS)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.setStartValue(self.pos())
+        anim.setEndValue(target)
+        self._edge_anim = anim
+        self._edge_animating = True
+
+        def finished():
+            if self._edge_anim is anim:
+                self._edge_anim = None
+            self._edge_animating = False
+            try:
+                on_done()
+            except Exception:
+                pass
+
+        anim.finished.connect(finished)
+        anim.start()
+
+    def _position_edge_tab(self, side: str, geo: QRect) -> None:
+        """把指示条放在隐藏后仍留在屏幕内的那条细缝里（纵向居中）。"""
+        tab = getattr(self, "_edge_tab", None)
+        if tab is None:
+            return
+        x = self.width() - _EDGE_PEEK_W + 1 if side == "left" else 1
+        y = max(0, (self.height() - tab.height()) // 2)
+        tab.move(x, y)
+
+    def _hide_edge_tab(self) -> None:
+        tab = getattr(self, "_edge_tab", None)
+        if tab is not None:
+            tab.hide()
+
+    def _raise_edge_topmost(self) -> None:
+        """贴边态把窗口临时压到最前（隐藏时只剩指示条；滑出时盖过其它窗口）。"""
+        import shiboken6
+
+        if not shiboken6.isValid(self) or not self.isVisible():
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            user32.SetWindowPos.argtypes = [
+                wintypes.HWND, wintypes.HWND,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            user32.SetWindowPos.restype = wintypes.BOOL
+            user32.SetWindowPos(
+                wintypes.HWND(int(self.winId())), wintypes.HWND(_HWND_TOPMOST),
+                0, 0, 0, 0,
+                _SWP_NOSIZE | _SWP_NOMOVE | _SWP_NOACTIVATE)
+        except Exception:
+            pass
 
     # ---------- 背景色 / 置顶 ----------
 
@@ -799,6 +1292,10 @@ class WidgetsBoard(QWidget):
         # 延时调用（showEvent 后的单次定时器）可能落在窗口已销毁之后
         if not shiboken6.isValid(self) or not self.isVisible():
             return
+        # 贴边态由贴边逻辑统一把窗口压在最前（滑出盖过其它窗口、隐藏只留
+        # 指示条）；这里若再压回底层会把刚滑出的面板藏到别的窗口后面
+        if self._edge_side is not None and self._edge_hide_enabled:
+            return
         try:
             import ctypes
             from ctypes import wintypes
@@ -828,16 +1325,21 @@ class WidgetsBoard(QWidget):
     def _apply_styles(self) -> None:
         """按当前配色表重设所有内联样式（主题切换与改背景色共用）。"""
         p = self._palette
-        self._root.setStyleSheet(
-            f"QFrame#boardPanel {{ background: {p.window_bg};"
-            f" border: 1px solid {p.line}; border-radius: 14px; }}")
-        self._bar.setStyleSheet(
-            f"QFrame#boardBar {{ background: {p.window_bg};"
-            f" border: 1px solid {p.line}; border-radius: 14px; }}")
-        self._title.setStyleSheet(
-            f"color: {p.text_secondary}; background: transparent;")
-        self._empty.setStyleSheet(
-            f"color: {p.text_secondary}; background: transparent; font-size: 9pt;")
+        self._root.setStyleSheet(self._panel_css("boardPanel"))
+        self._bar.setStyleSheet(self._panel_css("boardBar"))
+        if p.is_transparent:
+            # 透明模式下标题直接浮在壁纸上：垫一小块磨砂药丸保证可读
+            self._title.setStyleSheet(
+                f"color: {p.text_primary}; background: {p.surface};"
+                " border-radius: 9px; padding: 1px 8px;")
+            self._empty.setStyleSheet(
+                f"color: {p.text_secondary}; background: {p.surface};"
+                " border-radius: 10px; padding: 6px 10px; font-size: 9pt;")
+        else:
+            self._title.setStyleSheet(
+                f"color: {p.text_secondary}; background: transparent;")
+            self._empty.setStyleSheet(
+                f"color: {p.text_secondary}; background: transparent; font-size: 9pt;")
         grip = getattr(self, "_bar_grip", None)
         if grip is not None:
             grip.setStyleSheet(
@@ -884,6 +1386,17 @@ class WidgetsBoard(QWidget):
                     card.retheme()
         if self._collapsed:
             self._sync_dots()
+        # 透明模式标题有药丸内边距、可用宽跟着变，重新算一次省略/隐藏
+        if hasattr(self, "_title") and not getattr(self, "_collapsed", False):
+            try:
+                self._update_title(len(self._content_items()))
+            except Exception:
+                pass
+        tab = getattr(self, "_edge_tab", None)
+        if tab is not None:
+            tab.setStyleSheet(
+                f"QFrame#boardEdgeTab {{ background: {SiColors.THEME};"
+                f" border-radius: {_EDGE_TAB_W // 2}px; }}")
         # 图钉的选中态由置顶开关决定：统一按钮样式之后再单独覆盖
         self._refresh_pin_toggle()
 
@@ -947,6 +1460,11 @@ class WidgetsBoard(QWidget):
         self._force_opaque = True
         self._apply_opacity(animate=True)
         self._refresh_lock_btn()
+        # 贴边隐藏时鼠标移进来（哪怕只是探到边缘那几像素）立刻滑出
+        if self._edge_hidden:
+            self._show_from_edge()
+        else:
+            self._edge_hide_timer.stop()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802
@@ -955,6 +1473,10 @@ class WidgetsBoard(QWidget):
         btn = getattr(self, "_lock_btn", None)
         if btn is not None:
             btn.hide()
+        # 贴边状态：鼠标离开面板后延时缩回屏幕边缘
+        if (self._edge_side is not None and self._edge_hide_enabled
+                and not self._edge_hidden and not self._edge_drag_active()):
+            self._edge_hide_timer.start()
         super().leaveEvent(event)
 
     # ---------- 折叠 / 展开 ----------
@@ -991,7 +1513,11 @@ class WidgetsBoard(QWidget):
         （缩小状态点 → 聚合比例条），见 _sync_dots。
         """
         geo = self.geometry()
-        self._expanded_geom = (geo.x(), geo.y(), self._board_width(), self._board_height())
+        exp_x = geo.x()
+        if self._edge_hidden and self._edge_side and self._edge_geo is not None:
+            exp_x = self._edge_target_x(self._edge_side, self._edge_geo,
+                                        hidden=False)
+        self._expanded_geom = (exp_x, geo.y(), self._board_width(), self._board_height())
         self._root.hide()
         self._bar.show()
         self._collapsed = True
@@ -1007,12 +1533,17 @@ class WidgetsBoard(QWidget):
         # 折叠/展开不淡变透明度：windowOpacity 是用户设定值，动画会
         # 在中途覆盖它并在结束时跳回，观感是一次闪烁
         self._apply_opacity()
+        # 折叠后高度变小：贴边时保持贴边并重新对齐/安排缩回
+        self._sync_edge_dock()
 
     def _swap_to_expanded(self) -> None:
         self._bar.hide()
         self._root.show()
         self._collapsed = False
         self._apply_expanded_geometry()
+        # 收在屏外时被展开（托盘菜单）：先滑回可见位置，别停在外面
+        if self._edge_hidden:
+            self._show_from_edge(animate=False)
         # 折叠期间主窗口推送设备清单时走的是 _sync_dots（不建卡），
         # 展开必须按最新清单重建一次，否则会停在构造期那份空网格上
         # ——用户看到的就是「收着有状态点、展开却说还没有添加设备」。
@@ -1043,7 +1574,11 @@ class WidgetsBoard(QWidget):
     def _show_hint(self, text: str, global_pos) -> None:
         hint = self._ensure_hint()
         p = self._palette
-        hint.set_colors(p.window_bg, p.text_primary, p.line)
+        # 透明背景模式下 window_bg 是 "transparent"，直接拿来画提示框会看不见底，
+        # 用卡片玻璃色代替（悬停色更不透明一点，压在壁纸上字更清楚）
+        hint_bg = p.card_hover if p.is_transparent else p.window_bg
+        hint.set_colors(hint_bg, p.text_primary,
+                        p.card_border if p.is_transparent else p.line)
         hint.setText(text)
         hint.adjustSize()
         hint.move(global_pos + QPoint(12, 18))
@@ -1268,9 +1803,13 @@ class WidgetsBoard(QWidget):
         if not self._collapsed:
             self.resize(self._board_width(), self._board_height())
             self._remember_geometry()
-        # 锁定后不允许停在"拖动中"的中间态
+            self._sync_edge_dock()
+        # 锁定后不允许停在"拖动中/改宽度中"的中间态
         self._press_origin = None
-        self.unsetCursor()
+        self._press_moved = False
+        self._resize_state = None
+        self._btn_drag_state = None
+        self._clear_drag_cursor()
         # 若光标此刻已在面板上（例如从管理窗勾选锁定），浮锁要立刻可见，
         # 不能等用户移出再移入才触发 enterEvent
         self._refresh_lock_btn()
@@ -1494,8 +2033,13 @@ class WidgetsBoard(QWidget):
         super().showEvent(event)
         # 显示时把隐藏期间累积的读数补回卡片
         self._refresh_subtitles()
-        # show 之后窗口默认落在最前，等这一轮事件处理完再按置顶开关归位
+        # show 之后窗口默认落在最前，等这一轮事件处理完再按置顶开关归位；
+        # 随后再判断贴边：贴边的话吸附对齐并安排自动缩回
         QTimer.singleShot(0, self._apply_z_order)
+        if self._edge_hidden:
+            QTimer.singleShot(0, self._show_from_edge)
+        else:
+            QTimer.singleShot(0, self._sync_edge_dock)
 
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
@@ -1605,7 +2149,10 @@ class WidgetsBoard(QWidget):
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(_GRID_SPACING)
         grid.setVerticalSpacing(_GRID_SPACING)
-        for c in range(self._columns):
+        # 列数取「当前宽度实际排得下」的数：拖窄后自动减列换行，卡片不再重叠
+        cols = self._grid_columns()
+        self._grid_cols = cols
+        for c in range(cols):
             grid.setColumnStretch(c, 1)
         self._cards = {}
         self._scene_cards = {}
@@ -1621,31 +2168,57 @@ class WidgetsBoard(QWidget):
             # 面板上按住卡片拖动 = 排序（窗口拖动只发生在标题行/空白/折叠条，
             # 与卡片拖动不冲突），把 key 挂在控件上供 eventFilter 识别
             card._reorder_key = key
+            card._order_index = idx
             card.installEventFilter(self)
-            grid.addWidget(card, idx // self._columns, idx % self._columns)
+            grid.addWidget(card, idx // cols, idx % cols)
         self._grid = grid
         self._list_lay.addLayout(grid)
         self._list_lay.addStretch(1)
         self._install_hint_filters()
         if not self._collapsed:
-            # 列数/设备数变化后重算尺寸并记住展开态几何（拖动位置保持不变）
+            # 列数/设备数变化后重算尺寸并记住展开态几何（拖动位置保持不变；
+            # 换行变高时底边超出屏幕就整体上移，见 _visible_y）
             pos = self.geometry().topLeft()
-            self._expanded_geom = (pos.x(), pos.y(),
-                                   self._board_width(), self._board_height())
+            width, height = self._board_width(), self._board_height()
+            # 贴边隐藏中重建（如状态刷新/改列数）：落盘几何记"完整可见"的
+            # 位置，窗口本身仍停在屏外原位，不能中途闪出来
+            edge_hidden = (self._edge_hidden and self._edge_side is not None
+                           and self._edge_geo is not None)
+            if edge_hidden:
+                vis_x = self._edge_target_x(self._edge_side, self._edge_geo,
+                                            hidden=False)
+            else:
+                vis_x = pos.x()
+            y = self._visible_y(pos.y(), height)
+            self._expanded_geom = (vis_x, y, width, height)
             # 旧布局（宽卡片 + 多列）的 minimumSizeHint 会残留并钳制 resize：
             # 从多列切到单列时窗口缩不回去，必须先把最小尺寸清掉再重设
             self.setMinimumSize(0, 0)
             self._host.setMinimumSize(0, 0)
             self._host.updateGeometry()
-            self.resize(self._board_width(), self._board_height())
+            if edge_hidden:
+                self._edge_animating = True
+                self.setGeometry(
+                    self._edge_target_x(self._edge_side, self._edge_geo,
+                                        hidden=True), y, width, height)
+                self._edge_animating = False
+                self._position_edge_tab(self._edge_side, self._edge_geo)
+            else:
+                self.setGeometry(vis_x, y, width, height)
             # 布局事件（滚动条出现、标题栏最小宽）可能在 resize 之后把
             # 窗口撑回旧宽度，下一轮事件循环再校一次
             QTimer.singleShot(0, self._enforce_target_width)
-            self._save_timer.start()
+            # 只在可见时落盘防抖：构造期 / 隐藏态重建不应留下一枚稍后
+            # 触发的计时器，否则它会在别的实例刚存完几何之后把旧值盖回去
+            if self.isVisible():
+                self._save_timer.start()
         online = [d.did for d in self._devices
                   if d.online and self._known_power.get(d.did) is None]
         if online:
             self.refresh_power(online)
+        # 重建可能改了高度/位置（换行、改列数）：贴边面板重新对齐到边缘
+        if self.isVisible() and not self._collapsed and not self._edge_hidden:
+            self._sync_edge_dock()
 
     def _enforce_target_width(self) -> None:
         """按目标宽度校正窗口：布局把窗口撑大时再收一次。
@@ -1659,20 +2232,33 @@ class WidgetsBoard(QWidget):
         if (not shiboken6.isValid(self) or self._collapsed
                 or not self.isVisible()):
             return
+        # 贴边隐藏/滑动途中的位置是临时态，别在这里被拉回可见位置
+        if self._edge_hidden or self._edge_animating:
+            return
         target = self._board_width()
-        if self.width() != target:
-            self.resize(target, self._board_height())
+        height = self._board_height()
+        if self.width() != target or self.height() != height:
+            self.setGeometry(self.x(), self._visible_y(self.y(), height),
+                             target, height)
 
     def _update_title(self, count: int) -> None:
-        """标题 = 产品名 + 数量，按窗口宽度省略；窄到读不出字就整块收起。
+        """标题 = 产品名 + 数量，按标题行实际剩余宽度省略；放不下就整块收起。
 
-        单列窗口（168px）里工具钮已经占掉大半，标题只剩十几个像素，
-        强行省略只会留下一截残影，不如让位给按钮、保持标题行干净。
+        剩余宽 = 标题行宽 - 按钮组（布局实测宽） - 宽屏时保留的抓握区 - 边距。
+        透明背景模式标题带药丸内边距，一并扣掉。窄于 48px 就隐藏标题，
+        让出整段空白；窄到连 48px 都留不下时（如 168px 单列），整行工具
+        按钮都支持按住拖动窗口（见 _tool_btn_event），不再依赖空白区。
         """
         full = f"{_BOARD_TITLE} · {count}"
-        # 各工具钮 22px + 分隔线/间距约 20 + 根面板边距，给标题留余量
-        reserved = sum(b.width() for b in self._tool_buttons) + 34
-        avail = self._board_width() - reserved
+        width = self._board_width()
+        # 标题行宽 = 窗口宽 - 根面板左右留白 - 1px 边框*2
+        header_w = width - _MARGIN * 2 - 2
+        toolbar = getattr(self, "_toolbar", None)
+        toolbar_w = toolbar.sizeHint().width() if toolbar is not None else 135
+        # 标题行左右边距 4 + 标题/拉伸/按钮之间的 2 个 4px 间距
+        pad = 16 if getattr(self, "_palette", None) is not None \
+            and self._palette.is_transparent else 0
+        avail = header_w - 4 - 8 - toolbar_w - _HANDLE_GRIP_MIN - pad
         if avail < 48:
             self._title.hide()
             return
@@ -1680,8 +2266,34 @@ class WidgetsBoard(QWidget):
         self._title.setText(
             self._title.fontMetrics().elidedText(full, Qt.ElideRight, avail))
 
+    def _reflow_grid(self, cols: int) -> None:
+        """宽度变化让可用列数变了：把现有卡片就地换到新网格坐标（不重建卡片）。
+
+        拖动改宽度是逐帧的，不能每帧 _rebuild 一遍（卡片闪烁、按钮状态丢失）。
+        卡片对象保持原样，只按原顺序重新放进 cols 列的网格；拉伸系数按新列数
+        重设，多出来的旧列清零，行数自动由 Qt 重算。
+        """
+        grid = getattr(self, "_grid", None)
+        if grid is None:
+            self._grid_cols = cols
+            return
+        cards = []
+        while grid.count():
+            item = grid.takeAt(0)
+            card = item.widget()
+            if card is not None:
+                cards.append(card)
+        cards.sort(key=lambda c: getattr(c, "_order_index", 0))
+        for c in range(max(cols, grid.columnCount())):
+            grid.setColumnStretch(c, 1 if c < cols else 0)
+        for idx, card in enumerate(cards):
+            grid.addWidget(card, idx // cols, idx % cols)
+        self._grid_cols = cols
+        grid.invalidate()
+
     def _destroy_grid(self) -> None:
         grid = getattr(self, "_grid", None)
+        self._grid_cols = 0
         if grid is None:
             return
         for i in range(self._list_lay.count()):
@@ -1704,9 +2316,16 @@ class WidgetsBoard(QWidget):
                 break
 
     def set_columns(self, value: int) -> None:
-        """设定单排最多放几张卡片（1–9），越界值落库时钳制。"""
+        """设定单排最多放几张卡片（1–9），越界值落库时钳制。
+
+        重新选列数意味着回到"按列数自动排宽度"：之前拖动左右边缘调出来的
+        自定义宽度在这里清掉（也等于给用户一个回到默认宽度的入口）。
+        """
         self._columns = min(max(int(value), 1), 9)
         board_store.set_columns(self._columns)
+        if self._custom_width is not None:
+            self._custom_width = None
+            board_store.set_width(None)
         if self._collapsed:
             # 折叠态宽度锚定展开宽度：改列数时横条要跟着变，
             # 否则管理窗里调完列数、收起后宽度还对不上。
@@ -1721,6 +2340,62 @@ class WidgetsBoard(QWidget):
         return self._columns
 
     # ---------- 交互 ----------
+
+    def _tool_btn_event(self, btn, event) -> bool:
+        """标题行工具按钮：按住拖动 = 移动窗口，原地松开 = 按钮本身功能。
+
+        窄挂件（168px 单列）标题行被 5 个按钮占满、没有空白可抓；让按钮
+        也能被拖走：位移超过阈值就把这次按压变成窗口拖动并吞掉松手，
+        按钮不会误触发；没超过阈值完全不拦截，单击照常生效。
+        """
+        etype = event.type()
+        if etype == QEvent.Type.MouseButtonPress:
+            if event.button() != Qt.MouseButton.LeftButton:
+                return False
+            gpos = event.globalPosition().toPoint()
+            self._btn_drag_state = {
+                "origin": gpos,
+                "press_origin": gpos - self.frameGeometry().topLeft(),
+                "moved": False,
+            }
+            return False
+        if etype == QEvent.Type.MouseMove:
+            st = self._btn_drag_state
+            if st is None:
+                return False
+            if not (event.buttons() & Qt.MouseButton.LeftButton):
+                self._btn_drag_state = None
+                return False
+            gpos = event.globalPosition().toPoint()
+            if not st["moved"]:
+                if (gpos - st["origin"]).manhattanLength() < _DRAG_THRESHOLD:
+                    return False
+                st["moved"] = True
+                try:
+                    btn.setDown(False)
+                except Exception:
+                    pass
+                btn.setCursor(Qt.CursorShape.ClosedHandCursor)
+            target = gpos - st["press_origin"]
+            self.move(self._clamp_to_screen(target.x(), target.y()))
+            self._remember_geometry()
+            return True
+        if etype == QEvent.Type.MouseButtonRelease:
+            st = self._btn_drag_state
+            if st is None:
+                return False
+            self._btn_drag_state = None
+            if st["moved"]:
+                try:
+                    btn.setDown(False)
+                except Exception:
+                    pass
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                self._save_geometry()
+                self._sync_edge_dock()
+                return True
+            return False
+        return False
 
     def _toggle_power(self, did: str, btn) -> None:
         """点开关：已知状态时直接写反值（1 次往返）+ 乐观翻转按钮。"""
@@ -1848,9 +2523,12 @@ class WidgetsBoard(QWidget):
         try:
             etype = event.type()
             handle = getattr(self, "_handle", None)
+            toolbar = getattr(self, "_toolbar", None)
             bar = getattr(self, "_bar", None)
             root = getattr(self, "_root", None)
-            is_handle = handle is not None and obj is handle
+            # 按钮组容器（按钮之间的小缝）与标题行同等对待：按住也能拖窗口/单击收起
+            is_handle = ((handle is not None and obj is handle)
+                         or (toolbar is not None and obj is toolbar))
             is_bar = bar is not None and obj is bar
             is_root = root is not None and obj is root
             if event.type() == QEvent.Type.ToolTip:
@@ -1861,9 +2539,15 @@ class WidgetsBoard(QWidget):
                 return False
             if event.type() == QEvent.Type.Leave:
                 self._hide_hint()
+                # 离开面板时把边缘热区换上的双向箭头还原（拖拽/改宽度途中除外）
+                if self._resize_state is None and self._press_origin is None:
+                    if is_root or is_bar:
+                        self._clear_drag_cursor(obj)
             card_key = getattr(obj, "_reorder_key", None)
             if card_key is not None:
                 return self._card_drag_event(obj, card_key, event)
+            if getattr(obj, "_board_tool_btn", False):
+                return self._tool_btn_event(obj, event)
             if not (is_handle or is_bar or is_root):
                 return super().eventFilter(obj, event)
             if self._locked:
@@ -1874,6 +2558,23 @@ class WidgetsBoard(QWidget):
             if etype == QEvent.Type.MouseButtonPress:
                 if event.button() != Qt.MouseButton.LeftButton:
                     return False
+                # 左右边缘留白：按住进入"拖宽度"，不进入"移动窗口"。
+                # 只有 _root / _bar 有这条留白（_handle 夹在 root 左右边距
+                # 之间，两端是卡片区与按钮，不参与改宽度）。
+                if is_root or is_bar:
+                    edge = self._edge_at(event.globalPosition().toPoint())
+                    if edge is not None:
+                        self._press_origin = None
+                        self._press_moved = False
+                        self._resize_state = {
+                            "edge": edge,
+                            "origin_x": event.globalPosition().toPoint().x(),
+                            "x": self.x(),
+                            "w": self.width(),
+                            "moved": False,
+                        }
+                        obj.setCursor(Qt.CursorShape.SizeHorCursor)
+                        return True
                 self._press_origin = (
                     event.globalPosition().toPoint() - self.frameGeometry().topLeft())
                 self._press_moved = False
@@ -1881,31 +2582,46 @@ class WidgetsBoard(QWidget):
                 return True
 
             if etype == QEvent.Type.MouseMove:
-                if (self._press_origin is not None
-                        and event.buttons() & Qt.MouseButton.LeftButton):
-                    target = event.globalPosition().toPoint() - self._press_origin
-                    # 越过阈值才算拖拽：轻微抖动不应把"点击"变成"拖动"
-                    if not self._press_moved:
-                        if (target - self.pos()).manhattanLength() < _DRAG_THRESHOLD:
-                            return True
-                        self._press_moved = True
-                    self.move(self._clamp_to_screen(target.x(), target.y()))
-                    self._remember_geometry()
-                elif self._press_origin is not None:
-                    # 松手事件丢在窗口外（拖太快）时在这里收尾，避免光标卡住
-                    self._press_origin = None
-                    self.unsetCursor()
+                if self._resize_state is not None:
+                    if event.buttons() & Qt.MouseButton.LeftButton:
+                        self._resize_drag(event.globalPosition().toPoint().x())
+                    else:
+                        # 松手事件丢在窗口外（拖太快）时在这里收尾，避免光标卡住
+                        self._finish_resize(obj)
+                    return True
+                if self._press_origin is not None:
+                    if event.buttons() & Qt.MouseButton.LeftButton:
+                        target = event.globalPosition().toPoint() - self._press_origin
+                        # 越过阈值才算拖拽：轻微抖动不应把"点击"变成"拖动"
+                        if not self._press_moved:
+                            if (target - self.pos()).manhattanLength() < _DRAG_THRESHOLD:
+                                return True
+                            self._press_moved = True
+                        self.move(self._clamp_to_screen(target.x(), target.y()))
+                        self._remember_geometry()
+                    else:
+                        # 松手事件丢在窗口外（拖太快）时在这里收尾，避免光标卡住
+                        self._press_origin = None
+                        self._clear_drag_cursor(obj)
+                    return True
+                # 没按鼠标键的悬停移动（_root / _bar 开了 mouse tracking）：
+                # 靠近左右边缘留白时把光标换成左右双向箭头
+                self._update_edge_cursor(obj, event.globalPosition().toPoint())
                 return True
 
             if etype == QEvent.Type.MouseButtonRelease:
+                if self._resize_state is not None:
+                    self._finish_resize(obj)
+                    return True
                 if self._press_origin is None:
                     return True
                 self._press_origin = None
-                self.unsetCursor()
+                self._clear_drag_cursor(obj)
                 if self._press_moved:
-                    # 拖过：只落盘位置，不触发点击动作
+                    # 拖过：只落盘位置，不触发点击动作；贴边则吸附并等鼠标离开后缩回
                     self._press_moved = False
                     self._save_geometry()
+                    self._sync_edge_dock()
                     return True
                 self._press_moved = False
                 # 没拖动 → 视为单击
@@ -1918,6 +2634,119 @@ class WidgetsBoard(QWidget):
             # 事件过滤里的意外不得冒泡到 Qt（见上面的说明）
             return False
         return super().eventFilter(obj, event)
+
+    # ---------- 左右边缘拖动改宽度 ----------
+
+    def _edge_at(self, global_pos: QPoint) -> str | None:
+        """鼠标是否落在左右边缘热区：返回 "left" / "right" / None。
+
+        按窗口坐标判断（不依赖被按下的子控件坐标）：展开态热区就是
+        _root 左右各 _MARGIN 的留白条（高度覆盖整块面板），折叠态是
+        横条两端各 _MARGIN 的留白，两处坐标一致。
+        """
+        x = self.mapFromGlobal(global_pos).x()
+        if x <= _EDGE_GRIP:
+            return "left"
+        if x >= self.width() - 1 - _EDGE_GRIP:
+            return "right"
+        return None
+
+    def _update_edge_cursor(self, obj, global_pos: QPoint) -> None:
+        """悬停边缘时换左右双向箭头；离开边缘时恢复该区域平时的光标。"""
+        root = getattr(self, "_root", None)
+        bar = getattr(self, "_bar", None)
+        if obj is not root and obj is not bar:
+            return
+        if self._edge_at(global_pos) is not None:
+            obj.setCursor(Qt.CursorShape.SizeHorCursor)
+        elif obj is bar:
+            obj.setCursor(Qt.CursorShape.OpenHandCursor)
+        else:
+            obj.unsetCursor()
+
+    def _clear_drag_cursor(self, obj=None) -> None:
+        """把光标还原成各区域平时的样子（拖动/改宽度结束、锁定时用）。"""
+        self.unsetCursor()
+        root = getattr(self, "_root", None)
+        bar = getattr(self, "_bar", None)
+        if root is not None:
+            root.unsetCursor()
+        if bar is not None:
+            bar.setCursor(Qt.CursorShape.OpenHandCursor)
+
+    def _resize_drag(self, global_x: int) -> None:
+        """按鼠标水平位移改宽度：右边缘只动右边界，左边缘让左边界跟着走。
+
+        以按下时的窗口矩形为基准（不是逐帧累加），拖过头再拖回来宽度能
+        精确回到原位；两边都受屏幕可用范围与最小宽度（单排 1 张）约束。
+        """
+        st = self._resize_state
+        if st is None:
+            return
+        dx = global_x - st["origin_x"]
+        if not st["moved"]:
+            # 与移动窗口共用同一个位移阈值：单击边缘不改变宽度
+            if abs(dx) < _DRAG_THRESHOLD:
+                return
+            st["moved"] = True
+        screen = QGuiApplication.screenAt(
+            QPoint(st["x"] + st["w"] // 2, self.y() + self.height() // 2)
+        ) or QGuiApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            left, right = geo.left(), geo.left() + geo.width()
+            max_w = max(320, geo.width() - 16)
+        else:
+            left, right, max_w = -(10 ** 6), 10 ** 6, 10 ** 6
+        if st["edge"] == "right":
+            new_x = st["x"]
+            # 右边界不出屏；窗口本来就贴近右缘时至少保底最小宽度
+            limit = min(max_w, max(_MIN_BOARD_WIDTH, right - new_x))
+            new_w = min(max(st["w"] + dx, _MIN_BOARD_WIDTH), limit)
+        else:
+            right_edge = st["x"] + st["w"]
+            lo_x = max(left, right_edge - max_w)
+            hi_x = right_edge - _MIN_BOARD_WIDTH
+            new_x = max(lo_x, min(st["x"] + dx, hi_x))
+            new_w = max(_MIN_BOARD_WIDTH, right_edge - new_x)
+        # 拖动期间宽度直接记在内存里：_grid_columns / _board_height 都按它
+        # 实时算，拖窄到装不下原列数时立刻减列换行、窗口跟着长高（不落盘，
+        # 松手才写 board.json）
+        self._custom_width = new_w
+        cols = self._grid_columns()
+        if cols != self._grid_cols:
+            # 先换网格列数再算高度/尺寸：旧网格的最小宽会钳制后面缩窄
+            self._reflow_grid(cols)
+        new_h = self._board_height()
+        new_y = self._visible_y(self.y(), new_h)
+        if (new_x, new_y, new_w, new_h) != (
+                self.x(), self.y(), self.width(), self.height()):
+            self.setGeometry(new_x, new_y, new_w, new_h)
+
+    def _finish_resize(self, obj) -> None:
+        """结束改宽度：落盘自定义宽度并整理布局。"""
+        st = self._resize_state
+        if st is None:
+            return
+        self._resize_state = None
+        self._clear_drag_cursor(obj)
+        if not st["moved"]:
+            return
+        self._custom_width = max(_MIN_BOARD_WIDTH, self.width())
+        board_store.set_width(self._custom_width)
+        if self._collapsed:
+            # 折叠横条宽度锚定展开宽度：按新宽度重排状态点 / 聚合条
+            self._clear_dots()
+            self.setMinimumSize(0, 0)
+            self.resize(self._board_width(), _COLLAPSE_HEIGHT)
+            self._sync_dots()
+        else:
+            # 松手做一次完整重建：标题省略、行数/高度、最小尺寸清缓存、
+            # 网格列数全部按最终宽度/自定义宽度校正，避免拖到一半的中间态残留
+            self._rebuild()
+        self._remember_geometry()
+        self._save_geometry()
+        self._sync_edge_dock()
 
     def _clamp_to_screen(self, x: int, y: int) -> QPoint:
         """拖动时限制在工作区可见范围内，避免窗口被拖丢到屏幕外。"""
@@ -1945,27 +2774,46 @@ class WidgetsBoard(QWidget):
 
     def moveEvent(self, event) -> None:  # noqa: N802
         super().moveEvent(event)
-        self._remember_geometry()
-        self._save_timer.start()
+        # 贴边滑出/缩回途中的位置是临时态（屏幕外/半截），不能写进落盘几何
+        if not self._edge_animating and not self._edge_hidden:
+            self._remember_geometry()
+            self._save_timer.start()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        if not self._collapsed:
+        if (not self._collapsed and not self._edge_animating
+                and not self._edge_hidden):
             self._remember_geometry()
         self._position_lock_btn()
+        if (self._edge_tab.isVisible() and self._edge_side is not None
+                and self._edge_geo is not None):
+            self._position_edge_tab(self._edge_side, self._edge_geo)
 
     def hideEvent(self, event) -> None:  # noqa: N802
+        self._edge_hide_timer.stop()
+        self._edge_peek_timer.stop()
+        # 先停防抖计时器再落盘：隐藏后迟到的计时器没有意义，而且旧实例
+        # 残留的计时器可能在别的挂件实例之后落盘，把新几何覆盖回旧值
+        self._save_timer.stop()
         self._save_geometry()
         self._hide_drag_ghost()
         self._hide_hint()
         super().hideEvent(event)
 
-    def _show_context_menu(self, pos: QPoint) -> None:
+    def _build_context_menu(self) -> QMenu:
+        """组装右键菜单（与 exec 分开，方便离屏测试检查菜单项）。"""
         menu = QMenu(self)
         menu.setObjectName("appMenu")
         menu.addAction("管理挂件设备…").triggered.connect(self.manage_requested.emit)
         collapse_text = "展开挂件" if self._collapsed else "收起为细横条"
         menu.addAction(collapse_text).triggered.connect(self.toggle_collapse)
+        if self._custom_width is not None:
+            # 拖过左右边缘改宽度才出现：回到按列数自动算的默认宽度
+            menu.addAction("恢复默认宽度").triggered.connect(self.reset_width)
+        edge_action = menu.addAction("贴边自动隐藏")
+        edge_action.setCheckable(True)
+        edge_action.setChecked(self._edge_hide_enabled)
+        edge_action.toggled.connect(self.set_edge_hide)
         menu.addSeparator()
         menu.addAction("刷新设备").triggered.connect(
             lambda: self.refresh_power(list(self._dids)))
@@ -1973,7 +2821,10 @@ class WidgetsBoard(QWidget):
         lock_text = "解锁" if self._locked else "锁定"
         menu.addAction(lock_text).triggered.connect(lambda: self.set_locked(not self._locked))
         menu.addAction("隐藏挂件").triggered.connect(self.hide)
-        menu.exec(self.mapToGlobal(pos))
+        return menu
+
+    def _show_context_menu(self, pos: QPoint) -> None:
+        self._build_context_menu().exec(self.mapToGlobal(pos))
 
     def retheme(self) -> None:
         """主题切换。
@@ -2098,7 +2949,7 @@ class _BoardCard(QFrame):
         p = self._board.palette
         self.setStyleSheet(
             f"QFrame#boardCard {{ background: {p.card};"
-            f" border: 1px solid {p.line}; border-radius: 10px; }}"
+            f" border: 1px solid {p.card_border}; border-radius: 10px; }}"
             f"QFrame#boardCard:hover {{ background: {p.card_hover};"
             f" border-color: {p.card_border_hover}; }}")
         color = p.text_primary if self._online else p.offline_text
@@ -2166,7 +3017,7 @@ class _SceneCard(QFrame):
         p = self._board.palette
         self.setStyleSheet(
             f"QFrame#boardCard {{ background: {p.card};"
-            f" border: 1px solid {p.line}; border-radius: 10px; }}"
+            f" border: 1px solid {p.card_border}; border-radius: 10px; }}"
             f"QFrame#boardCard:hover {{ background: {p.card_hover};"
             f" border-color: {p.card_border_hover}; }}")
         self._name.setStyleSheet(
