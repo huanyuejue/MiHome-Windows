@@ -31,7 +31,28 @@ def _enable_per_monitor_dpi() -> None:
         pass
 
 
+def _ensure_std_streams() -> None:
+    """无控制台启动（pythonw.exe / 计划任务等）时 sys.stdout/stderr 是 None。
+
+    上游依赖在**导入期**就会调 sys.stdout.isatty()（mijiaAPI 的彩色日志
+    格式化器），None 会直接抛 AttributeError 让程序在黑框运行方式下启动
+    即退出。这里先补一个写往 devnull 的空流，日志文件仍由 setup_logging /
+    setup_console_log 接管。
+    """
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name) is not None:
+            continue
+        try:
+            setattr(sys, name, open(os.devnull, "w", encoding="utf-8",
+                                    errors="replace"))
+        except OSError:
+            import io
+
+            setattr(sys, name, io.StringIO())
+
+
 _enable_per_monitor_dpi()
+_ensure_std_streams()
 
 from PySide6.QtCore import QLockFile, QTimer, Qt
 from PySide6.QtGui import QFont
