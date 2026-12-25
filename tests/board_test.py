@@ -19,8 +19,9 @@ from tests._isolate import isolate
 
 isolate()
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
+from PySide6.QtGui import QCursor, QEnterEvent, QGuiApplication, QMouseEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 app = QApplication([])
@@ -29,6 +30,7 @@ from app.core import cache as _device_cache
 _device_cache.save = lambda *a, **k: None
 
 from app.core import board_store
+from app.core.board_store import BG_TRANSPARENT
 
 # 防回归：测试必须写在临时目录。隔离一旦失效，跑测试就会清空用户的
 # 真实挂件设备（曾真实发生，用户表现为"每次启动设置都丢"）
@@ -41,7 +43,8 @@ from app.core.jobs import JobExecutor
 from app.ui import si_theme
 from app.ui.si_theme import SiColors
 from app.ui.theme_service import apply_theme
-from app.ui.widgets_board import WidgetsBoard, _COLLAPSE_HEIGHT
+from app.ui.widgets_board import (
+    WidgetsBoard, _BoardPalette, _COLLAPSE_HEIGHT, _EDGE_PEEK_W, _MIN_BOARD_WIDTH)
 from app.ui.board_manager import BoardManagerDialog
 
 # 测试全程离线：挂件建卡后会补拉开关状态，假设备没有真实云端，
@@ -95,6 +98,9 @@ print("1. board.json 存取 + 越界钳制 + 旧开关迁移 OK")
 
 # ---------- 2. 挂件渲染 + 空态 ----------
 apply_theme("dark")
+# 贴边自动隐藏默认开启；普通用例先关掉（贴边定时器/动画会移动窗口），
+# 专门的贴边用例在第 32 节单独打开验证
+board_store.set_edge_hide(False)
 svc = MijiaService()
 jobs = JobExecutor()
 devs = [
@@ -258,7 +264,9 @@ def _send(target, kind, gpos, buttons=Qt.MouseButton.LeftButton):
         def globalPosition(self):
             return QPointF(self._gpos)
 
-    return board.eventFilter(target, _Wrapped(ev, gpos))
+    # 事件过滤器挂在"这块挂件"上：按事件目标反查它所属的顶层挂件，
+    # 这样 `board` 与测试里新建的其它挂件实例都能直接用同一个 helper
+    return target.window().eventFilter(target, _Wrapped(ev, gpos))
 
 
 board._collapse()
@@ -857,7 +865,8 @@ board._collapse()
 app.processEvents()
 assert board.collapsed
 one_col = board._board_width()
-assert one_col < 200, f"1 列宽度异常（卡片变宽了？）: {one_col}"
+assert one_col == _MIN_BOARD_WIDTH, \
+    f"1 列宽度应按最小宽 {_MIN_BOARD_WIDTH} 渲染: {one_col}"
 # 折叠横条宽度锚定展开宽度，但不得低于横条自身的最小宽（离屏字体度量
 # 偏大时聚合条最小宽会高于 one_col；真机字体正常时两者一致）
 assert board.width() == max(one_col, board._bar.minimumSizeHint().width()), \
@@ -908,16 +917,16 @@ assert not hasattr(board, "_bar_count"), "折叠横条仍残留计数 label"
 board._expand()
 app.processEvents()
 
-# 单列与多列卡宽一致：从多列切单列后窗口必须缩回去，旧布局的
-# minimumSizeHint 会把它顶在旧宽度上（用户实测：要收起再展开才恢复）
+# 从多列切回单列：窗口必须缩回 168，旧布局的 minimumSizeHint 会把它
+# 顶在旧宽度上（用户实测：要收起再展开才恢复）；单列卡片宽度与多列一致
 board.set_columns(2)
 app.processEvents()
 two_col_card = next(iter(board._cards.values())).width()
 board.set_columns(1)
 app.processEvents()
 one_col_card = next(iter(board._cards.values())).width()
-assert board.width() == board._board_width(), \
-    f"单列窗口被旧布局顶大: {board.width()} vs {board._board_width()}"
+assert board.width() == board._board_width() == _MIN_BOARD_WIDTH, \
+    f"单列窗口宽度不对: {board.width()} vs {board._board_width()}"
 assert abs(one_col_card - two_col_card) <= 2, \
     f"单列卡片宽度与多列不一致: {one_col_card} vs {two_col_card}"
 print("15. 折叠宽度锚定 + 智能降级（点→聚合→宽条恢复）+ 单列宽度 OK")
@@ -1354,6 +1363,17 @@ tm2.reject()
 app.processEvents()
 print("25b. 托盘管理窗房间筛选（选项 / 筛选 / 保存不受影响 / 场景页收起）OK")
 
+# 第 26 节起的用例各自新建挂件实例，并断言 board_store 里刚落盘的几何。
+# 先把前面几节仍在运行的主挂件 / 主窗口挂件隐藏掉：hideEvent 会落盘并停掉
+# 它们的几何防抖计时器，避免主挂件迟到的定时保存把新实例写下的几何盖回去
+# （测试机快、节与节间隔小于 400ms 时会偶发）。
+board.hide()
+board.deleteLater()
+win.hide_board()
+if win._board is not None:
+    win._board.hide()
+app.processEvents()
+
 # ---------- 26. 单排挂件：底部不留空行、不出滚动条 ----------
 board_store.set_locked(True)
 board_store.set_columns(3)
@@ -1398,6 +1418,737 @@ locker.deleteLater()
 app.processEvents()
 print("27. 锁定后高度自适应收缩 OK")
 
+# ---------- 28. 按住左右边缘拖动改宽度 ----------
+# 需求：像普通窗口一样拖挂件左右边缘改面板宽度（此前宽度只能按 1–9 列
+# 自动算，没法自由拉宽/收窄）。热区 = 面板左右各 _MARGIN(10px) 留白。
+board_store.set_locked(False)
+board_store.set_columns(3)
+board_store.set_width(None)
+board_store.set_collapsed(False)
+board_store.save_devices(["d0", "d1", "d2"])
+resizer = WidgetsBoard(svc, jobs, None)
+resizer.set_devices(devs[:3], {d.did: True for d in devs[:3]})
+resizer.show()
+resizer.move(150, 100)
+app.processEvents()
+assert resizer._custom_width is None
+auto_w = resizer.width()
+assert auto_w == resizer._board_width() == 3 * 148 + 6 * 2 + 20, f"自动宽度异常: {auto_w}"
+
+# 28a. board.json 的 width 字段：默认 None，越界/非法拒绝，None 清掉
+assert board_store.get_width() is None
+board_store.set_width(600)
+assert board_store.get_width() == 600
+board_store.set_width(10)
+assert board_store.get_width() == 600, "过小宽度应被拒绝"
+board_store.set_width(99999)
+assert board_store.get_width() == 600, "过大宽度应被拒绝"
+board_store.set_width("abc")
+assert board_store.get_width() == 600, "非法宽度应被拒绝"
+board_store.set_width(None)
+assert board_store.get_width() is None
+
+# 28b. 鼠标悬停在左右留白上：光标变左右双向箭头；移回面板中间恢复
+rx, ry = resizer.x(), resizer.y()
+_send(resizer._root, QEvent.Type.MouseMove,
+      QPointF(rx + 3, ry + 60), Qt.MouseButton.NoButton)
+assert resizer._root.cursor().shape() == Qt.CursorShape.SizeHorCursor, \
+    "悬停左边缘未显示左右双向箭头"
+_send(resizer._root, QEvent.Type.MouseMove,
+      QPointF(rx + resizer.width() - 3, ry + 60), Qt.MouseButton.NoButton)
+assert resizer._root.cursor().shape() == Qt.CursorShape.SizeHorCursor, \
+    "悬停右边缘未显示左右双向箭头"
+_send(resizer._root, QEvent.Type.MouseMove,
+      QPointF(rx + 80, ry + 60), Qt.MouseButton.NoButton)
+assert resizer._root.cursor().shape() != Qt.CursorShape.SizeHorCursor, \
+    "离开边缘后光标未恢复"
+
+# 28c. 在边缘单击（没位移）：不改宽度、不产生自定义宽度
+_send(resizer._root, QEvent.Type.MouseButtonPress, QPointF(rx + 3, ry + 60))
+_send(resizer._root, QEvent.Type.MouseButtonRelease,
+      QPointF(rx + 3, ry + 60), Qt.MouseButton.NoButton)
+app.processEvents()
+assert resizer.width() == auto_w, "单击边缘不应改变宽度"
+assert resizer._custom_width is None and board_store.get_width() is None, \
+    "单击边缘不应写自定义宽度"
+
+# 28d. 拖右边缘向右 80px：位置不动、只加宽，宽度落盘
+right_pt = QPointF(rx + resizer.width() - 3, ry + 60)
+_send(resizer._root, QEvent.Type.MouseButtonPress, right_pt)
+_send(resizer._root, QEvent.Type.MouseMove, right_pt + QPointF(80, 0))
+app.processEvents()
+assert resizer.x() == rx, f"拖右边缘不应移动窗口 x: {resizer.x()} vs {rx}"
+assert resizer.width() == auto_w + 80, \
+    f"右边缘拖动未加宽: {resizer.width()} vs {auto_w + 80}"
+_send(resizer._root, QEvent.Type.MouseButtonRelease,
+      right_pt + QPointF(80, 0), Qt.MouseButton.NoButton)
+app.processEvents()
+assert resizer._custom_width == auto_w + 80
+assert board_store.get_width() == auto_w + 80, "自定义宽度未落盘"
+assert resizer.width() == auto_w + 80, "松手后宽度被改回"
+assert board_store.get_geometry()[2] == auto_w + 80, "展开态几何未记住新宽度"
+
+# 28e. 拖左边缘向左 60px：右边界固定，x 左移、宽度同量加宽
+w_before, x_before = resizer.width(), resizer.x()
+left_pt = QPointF(x_before + 3, ry + 60)
+_send(resizer._root, QEvent.Type.MouseButtonPress, left_pt)
+_send(resizer._root, QEvent.Type.MouseMove, left_pt - QPointF(60, 0))
+app.processEvents()
+assert resizer.x() == x_before - 60, f"拖左边缘未平移窗口: {resizer.x()}"
+assert resizer.width() == w_before + 60, \
+    f"拖左边缘未加宽: {resizer.width()} vs {w_before + 60}"
+assert resizer.x() + resizer.width() == x_before + w_before, "左边缘拖动时右边界应固定"
+_send(resizer._root, QEvent.Type.MouseButtonRelease,
+      left_pt - QPointF(60, 0), Qt.MouseButton.NoButton)
+app.processEvents()
+assert board_store.get_width() == w_before + 60
+
+# 28f. 最小宽度：往里拖过头也夹在「单排 1 张」的宽度
+x_before = resizer.x()
+right_pt = QPointF(x_before + resizer.width() - 3, ry + 60)
+_send(resizer._root, QEvent.Type.MouseButtonPress, right_pt)
+_send(resizer._root, QEvent.Type.MouseMove, right_pt - QPointF(4000, 0))
+app.processEvents()
+assert resizer.width() == _MIN_BOARD_WIDTH, \
+    f"拖太窄未夹到最小宽度: {resizer.width()} vs {_MIN_BOARD_WIDTH}"
+assert resizer.x() == x_before, "右边缘收窄不应移动窗口"
+_send(resizer._root, QEvent.Type.MouseButtonRelease,
+      right_pt - QPointF(4000, 0), Qt.MouseButton.NoButton)
+app.processEvents()
+assert board_store.get_width() == _MIN_BOARD_WIDTH
+# 左边缘往里拖同样夹在最小宽度，且右边界仍在原位
+right_edge = resizer.x() + resizer.width()
+left_pt = QPointF(resizer.x() + 3, ry + 60)
+_send(resizer._root, QEvent.Type.MouseButtonPress, left_pt)
+_send(resizer._root, QEvent.Type.MouseMove, left_pt + QPointF(4000, 0))
+app.processEvents()
+assert resizer.width() == _MIN_BOARD_WIDTH, \
+    f"左边缘收窄未夹到最小宽度: {resizer.width()}"
+assert resizer.x() + resizer.width() == right_edge, "左边缘收窄时右边界应固定"
+_send(resizer._root, QEvent.Type.MouseButtonRelease,
+      left_pt + QPointF(4000, 0), Qt.MouseButton.NoButton)
+app.processEvents()
+
+# 28g. 锁定后不响应边缘拖动（形态固定）
+w_locked = resizer.width()
+resizer.set_locked(True)
+app.processEvents()
+lock_pt = QPointF(resizer.x() + resizer.width() - 3, resizer.y() + 20)
+_send(resizer._root, QEvent.Type.MouseButtonPress, lock_pt)
+_send(resizer._root, QEvent.Type.MouseMove, lock_pt + QPointF(70, 0))
+_send(resizer._root, QEvent.Type.MouseButtonRelease,
+      lock_pt + QPointF(70, 0), Qt.MouseButton.NoButton)
+app.processEvents()
+assert resizer._resize_state is None and resizer.width() == w_locked, \
+    "锁定后不应还能拖边缘改宽度"
+resizer.set_locked(False)
+app.processEvents()
+
+# 28h. 折叠态拖横条右边缘：宽度同样生效并落盘，展开后沿用
+resizer._collapse()
+app.processEvents()
+assert resizer.collapsed and resizer.width() == _MIN_BOARD_WIDTH
+cw = resizer.width()
+bar_pt = QPointF(resizer.x() + resizer.width() - 3, resizer.y() + 16)
+_send(resizer._bar, QEvent.Type.MouseButtonPress, bar_pt)
+_send(resizer._bar, QEvent.Type.MouseMove, bar_pt + QPointF(90, 0))
+app.processEvents()
+assert resizer.collapsed, "拖折叠条边缘不应展开"
+assert resizer.width() == cw + 90, f"折叠态拖边缘未加宽: {resizer.width()}"
+_send(resizer._bar, QEvent.Type.MouseButtonRelease,
+      bar_pt + QPointF(90, 0), Qt.MouseButton.NoButton)
+app.processEvents()
+assert resizer.collapsed and resizer.height() == _COLLAPSE_HEIGHT
+assert board_store.get_width() == cw + 90
+resizer._expand()
+app.processEvents()
+assert resizer.width() == cw + 90 == resizer._board_width(), \
+    f"折叠态拖出的宽度展开后未沿用: {resizer.width()} vs {cw + 90}"
+
+# 28i. 重新选列数 = 回到按列数自动的宽度（自定义宽度让位）
+resizer.set_columns(4)
+app.processEvents()
+assert resizer._custom_width is None and board_store.get_width() is None, \
+    "改列数后应清掉自定义宽度"
+assert resizer.width() == resizer._board_width() == 4 * 148 + 6 * 3 + 20, \
+    f"改列数后宽度未回到自动值: {resizer.width()}"
+
+# 28j. 恢复默认宽度：右键菜单出现该项，reset_width 生效
+drag_pt = QPointF(resizer.x() + resizer.width() - 3, resizer.y() + 60)
+_send(resizer._root, QEvent.Type.MouseButtonPress, drag_pt)
+_send(resizer._root, QEvent.Type.MouseMove, drag_pt + QPointF(40, 0))
+_send(resizer._root, QEvent.Type.MouseButtonRelease,
+      drag_pt + QPointF(40, 0), Qt.MouseButton.NoButton)
+app.processEvents()
+assert resizer._custom_width == 4 * 148 + 6 * 3 + 20 + 40
+
+captured = [act.text() for act in resizer._build_context_menu().actions()]
+assert "恢复默认宽度" in captured, \
+    f"拖过宽度后右键菜单应出现恢复默认宽度: {captured}"
+
+# 自定义宽度跨实例持久化：重建挂件直接沿用落盘的宽度
+reborn = WidgetsBoard(svc, jobs, None)
+assert reborn._custom_width == resizer._custom_width, "重启后自定义宽度丢失"
+assert reborn._board_width() == resizer._custom_width, \
+    f"重启后宽度未按自定义值: {reborn._board_width()} vs {resizer._custom_width}"
+reborn.hide()
+reborn.deleteLater()
+
+resizer.reset_width()
+app.processEvents()
+assert resizer._custom_width is None and board_store.get_width() is None
+assert resizer.width() == 4 * 148 + 6 * 3 + 20, "恢复默认宽度未回到按列数自动"
+# 恢复默认后右键菜单不再出现该项
+captured = [act.text() for act in resizer._build_context_menu().actions()]
+assert "恢复默认宽度" not in captured, \
+    f"没拖过宽度时右键菜单不应出现恢复默认宽度: {captured}"
+
+# 落盘宽度小于下限时按最小宽度渲染（board_store 只做粗校验）
+board_store.set_width(120)
+clamped = WidgetsBoard(svc, jobs, None)
+assert clamped._board_width() == _MIN_BOARD_WIDTH, \
+    f"过小自定义宽度未夹到最小宽度: {clamped._board_width()}"
+clamped.hide()
+clamped.deleteLater()
+board_store.set_width(None)
+
+resizer.hide()
+resizer.deleteLater()
+board_store.set_columns(3)
+app.processEvents()
+print("28. 左右边缘拖动改宽度（光标 / 右边缘 / 左边缘 / 最小宽 / 锁定 / 折叠 / 改列数复位 / 恢复默认 / 持久化）OK")
+
+# ---------- 29. 拖窄自动减列换行：卡片不得重叠、高度跟着长、底边不出屏 ----------
+# 用户反馈：把面板往左拖窄后 3 列卡片挤在同一行互相重叠「糊成一团」，
+# 而且面板贴着屏幕底部时变高会长出屏幕下面。这里锁死：
+#   - 实际列数 = min(设定列数, 当前宽度能放下的列数)，拖窄自动换行
+#   - 高度按实际行数实时重算；底边超出可用区时窗口整体上移，底边贴屏
+#   - 拖宽回去自动恢复列数，卡片互不重叠、都在面板内
+board_store.set_locked(False)
+board_store.set_columns(3)
+board_store.set_width(None)
+board_store.set_collapsed(False)
+board_store.save_devices([f"d{i}" for i in range(5)])
+# 前面用例可能留下场景/混排顺序，这里只要 5 台设备，先清干净
+board_store.save_scenes([])
+board_store.save_order([])
+reflow = WidgetsBoard(svc, jobs, None)
+reflow.set_devices(devs[:5], {d.did: True for d in devs[:5]})
+reflow.show()
+reflow.move(60, 60)
+app.processEvents()
+
+
+def _cards_rects(widget):
+    """返回所有卡片在挂件坐标系里的矩形（用于检查重叠/越界）。"""
+    out = []
+    for card in list(widget._cards.values()) + list(widget._scene_cards.values()):
+        top_left = card.mapTo(widget, QPoint(0, 0))
+        out.append((card, top_left, QRect(top_left, card.size())))
+    return out
+
+
+def _assert_cards_clean(widget, cols, label):
+    """卡片不重叠、都落在面板内、每张不窄于卡片最小宽，且网格确实是 cols 列。"""
+    assert widget._grid_cols == cols, f"{label}: 实际列数应为 {cols}，得到 {widget._grid_cols}"
+    rects = _cards_rects(widget)
+    assert len(rects) == 5, f"{label}: 卡片数不对 {len(rects)}"
+    panel = QRect(0, 0, widget.width(), widget.height())
+    for i, (card, pos, rect) in enumerate(rects):
+        assert panel.contains(rect), \
+            f"{label}: 卡片{i} 越出面板 {rect} -> 面板 {panel}"
+        # 卡片最小宽 148，扣掉面板 1px 边框与舍入实际可到 147
+        assert card.width() >= 145, f"{label}: 卡片{i} 被挤窄到 {card.width()}"
+        for j in range(i + 1, len(rects)):
+            assert not rect.intersects(rects[j][2]), \
+                f"{label}: 卡片{i} {rect} 与卡片{j} {rects[j][2]} 重叠"
+    return rects
+
+
+def _drag_right_edge_to(widget, target_w):
+    """按住右边缘拖到指定宽度（走真实 eventFilter 路径）。"""
+    pt = QPointF(widget.x() + widget.width() - 3, widget.y() + 60)
+    dx = QPointF(target_w - widget.width(), 0)
+    _send(widget._root, QEvent.Type.MouseButtonPress, pt)
+    _send(widget._root, QEvent.Type.MouseMove, pt + dx)
+    app.processEvents()
+    _send(widget._root, QEvent.Type.MouseButtonRelease, pt + dx,
+          Qt.MouseButton.NoButton)
+    app.processEvents()
+
+
+# 29a. 初始 3 列 476 宽、5 张卡 = 2 行 163 高
+assert reflow.width() == 476 and reflow._grid_cols == 3
+assert reflow.height() == 163, f"5 张卡 3 列应为 2 行 163 高: {reflow.height()}"
+_assert_cards_clean(reflow, 3, "29a")
+
+# 29b. 拖窄到 362（用户截图里的状态）：自动降到 2 列、3 行、225 高，不重叠
+_drag_right_edge_to(reflow, 362)
+assert reflow.width() == 362 and reflow._custom_width == 362
+assert reflow._grid_cols == 2, f"362 宽应排 2 列，实际 {reflow._grid_cols}"
+assert reflow.height() == 42 + 3 * 56 + 2 * 6 + 3 == 225, \
+    f"2 列 5 张应为 3 行 225 高: {reflow.height()}"
+rects = _assert_cards_clean(reflow, 2, "29b")
+# 首行两张并排、第三张换到第二行（列坐标变了而不是全挤第一行）
+assert rects[0][1].y() == rects[1][1].y() < rects[2][1].y(), \
+    f"换行位置不对: {[r[1] for r in rects]}"
+assert board_store.get_geometry()[3] == 225, \
+    f"新高度未写入展开态几何: {board_store.get_geometry()}"
+
+# 29c. 拖到最小宽度（单列）：1 列 5 行 349 高，纵向排开
+_drag_right_edge_to(reflow, _MIN_BOARD_WIDTH)
+assert reflow.width() == _MIN_BOARD_WIDTH and reflow._grid_cols == 1
+assert reflow.height() == 42 + 5 * 56 + 4 * 6 + 3 == 349, \
+    f"1 列 5 张应为 5 行 349 高: {reflow.height()}"
+_assert_cards_clean(reflow, 1, "29c")
+
+# 29d. 再拖宽到 632：恢复到 4 列（上限仍受设定列数 3 约束 → 实际最多 3 列）
+# 设定列数还是 3，所以宽到能放 4 列也只排 3 列
+_drag_right_edge_to(reflow, 632)
+assert reflow._grid_cols == 3, f"设定 3 列时不应超过 3 列: {reflow._grid_cols}"
+assert reflow.height() == 163
+_assert_cards_clean(reflow, 3, "29d")
+
+# 29e. 列数上限放开到 5 后：宽 784 一排 5 张、1 行 101 高
+reflow.set_columns(5)
+app.processEvents()
+assert reflow._custom_width is None, "改列数应清掉自定义宽度"
+assert reflow.width() == 5 * 148 + 4 * 6 + 20 == 784
+assert reflow._grid_cols == 5 and reflow.height() == 42 + 56 + 3 == 101
+_assert_cards_clean(reflow, 5, "29e")
+
+# 29f. 贴在屏幕底部时拖窄变高：底边不超出可用区，窗口整体上移
+screen_geo = QGuiApplication.primaryScreen().availableGeometry()
+reflow.set_columns(3)
+app.processEvents()
+reflow.move(0, screen_geo.bottom() + 1 - reflow.height())
+app.processEvents()
+y_at_bottom = reflow.y()
+_drag_right_edge_to(reflow, 362)
+assert reflow.height() == 225
+assert reflow.y() + reflow.height() == screen_geo.bottom() + 1, \
+    f"变高后底边超出屏幕: y={reflow.y()} h={reflow.height()} 屏底={screen_geo.bottom() + 1}"
+assert reflow.y() < y_at_bottom, "变高应整体上移而不是长出屏幕"
+_assert_cards_clean(reflow, 2, "29f")
+
+# 29g. 用户已落盘的窄宽度（width=362 + columns=3）重启后直接按 2 列排好
+board_store.set_columns(3)
+board_store.set_width(362)
+reborn2 = WidgetsBoard(svc, jobs, None)
+reborn2.set_devices(devs[:5], {d.did: True for d in devs[:5]})
+reborn2.show()
+app.processEvents()
+assert reborn2._grid_cols == 2 and reborn2.height() == 225, \
+    f"重启后窄面板未按实际列数排: cols={reborn2._grid_cols} h={reborn2.height()}"
+_assert_cards_clean(reborn2, 2, "29g")
+reborn2.hide()
+reborn2.deleteLater()
+
+# 29h. 标题栏仍能向上拖动窗口（移动位置与改宽度互不影响）
+reflow.move(100, 300)
+app.processEvents()
+before_x, before_y = reflow.x(), reflow.y()
+grab = QPointF(before_x + 60, before_y + 10)
+_send(reflow._handle, QEvent.Type.MouseButtonPress, grab)
+_send(reflow._handle, QEvent.Type.MouseMove, grab - QPointF(0, 50))
+app.processEvents()
+assert reflow.y() == before_y - 50 and reflow.x() == before_x, \
+    f"标题栏向上拖动失效: ({before_x},{before_y}) -> ({reflow.x()},{reflow.y()})"
+_send(reflow._handle, QEvent.Type.MouseButtonRelease, grab - QPointF(0, 50),
+      Qt.MouseButton.NoButton)
+app.processEvents()
+assert reflow.width() == 362 and reflow._grid_cols == 2, "向上移动不应改变宽度/列数"
+
+reflow.reset_width()
+app.processEvents()
+assert reflow.width() == 476 and reflow._grid_cols == 3 and reflow.height() == 163, \
+    f"恢复默认宽度后未回到 3 列 2 行: w={reflow.width()} h={reflow.height()}"
+_assert_cards_clean(reflow, 3, "29i")
+
+reflow.hide()
+reflow.deleteLater()
+board_store.set_width(None)
+board_store.set_columns(3)
+app.processEvents()
+print("29. 拖窄自动减列换行（不重叠 / 高度自适应 / 底边贴屏 / 重启沿用 / 向上拖动）OK")
+
+# ---------- 30. 透明背景（露出壁纸）：面板不铺底色、卡片半透明磨砂 ----------
+board_store.set_bg(None)
+assert board_store.get_bg() is None
+board_store.set_bg(BG_TRANSPARENT)
+assert board_store.get_bg() == BG_TRANSPARENT, "透明背景未正确存取"
+board_store.set_bg("#12ab34")
+assert board_store.get_bg() == "#12ab34"
+board_store.set_bg("rgba(0,0,0,0.5)")
+assert board_store.get_bg() == "#12ab34", "非法背景值不应覆盖已存值"
+board_store.set_bg(BG_TRANSPARENT)
+assert board_store.get_bg() == BG_TRANSPARENT
+
+# 30a. 配色表：透明模式不铺面板底色，卡片/按钮是半透明玻璃；随主题明暗换玻璃色
+apply_theme("dark")
+dark_pal = _BoardPalette(BG_TRANSPARENT)
+assert dark_pal.is_transparent and dark_pal.window_bg == "transparent"
+assert dark_pal.card.startswith("rgba(") and dark_pal.card_hover.startswith("rgba(")
+assert dark_pal.surface.startswith("rgba("), "透明模式工具按钮应有半透明玻璃底"
+apply_theme("light")
+light_pal = _BoardPalette(BG_TRANSPARENT)
+assert light_pal.is_transparent and light_pal.window_bg == "transparent"
+assert light_pal.card != dark_pal.card, "透明卡片底色应跟随主题明暗重算"
+assert light_pal.text_primary != dark_pal.text_primary
+# 普通模式（跟随主题 / 固定色）不受影响：仍有实色面板底
+assert _BoardPalette(None).is_transparent is False
+assert _BoardPalette("#223344").window_bg == "#223344"
+
+# 30b. 挂件窗口：根面板透明无边框，卡片/折叠条/标题有磨砂玻璃底
+board_store.set_locked(False)
+board_store.set_columns(3)
+board_store.set_width(None)
+board_store.set_collapsed(False)
+board_store.save_devices([f"d{i}" for i in range(3)])
+board_store.save_scenes([])
+board_store.save_order([])
+trans = WidgetsBoard(svc, jobs, None)
+trans.set_devices(devs[:3], {d.did: True for d in devs[:3]})
+trans.show()
+app.processEvents()
+assert trans.bg() == BG_TRANSPARENT and trans.palette.is_transparent
+root_qss = trans._root.styleSheet()
+# 不能是 background: transparent —— Windows 逐像素透明窗口对 alpha=0 的像素
+# 直接跳过命中测试，点击/拖动会穿透到桌面，边缘热区就拉不到了。
+# 必须是 alpha 极低的隐形底（2/255），肉眼不可见但整块面板都能接住鼠标。
+assert "rgba(0, 0, 0, 2)" in root_qss and "border: none" in root_qss, \
+    f"透明模式根面板应铺隐形命中底而非全透明: {root_qss}"
+assert "background: transparent" not in root_qss, \
+    "根面板写 background: transparent 会让鼠标穿透，拖不到边缘"
+assert "rgba(" in trans._bar.styleSheet(), "折叠横条应保留磨砂玻璃底"
+card = trans._cards[devs[0].did]
+assert "rgba(" in card.styleSheet(), f"卡片缺少半透明玻璃底: {card.styleSheet()}"
+assert "border: 1px solid rgba(" in card.styleSheet(), "透明模式卡片应保留细描边"
+title_qss = trans._title.styleSheet()
+assert "rgba(" in title_qss, f"透明模式标题应有药丸底保证可读: {title_qss}"
+# 工具按钮也应是半透明玻璃底，而不是不透明实色
+tool_btn = trans._tool_buttons[0]
+assert "rgba(" in tool_btn.styleSheet(), \
+    f"透明模式工具按钮仍是不透明底色: {tool_btn.styleSheet()}"
+# 真正不画可见底色：面板左侧留白处（无卡片）alpha 应为极低（1–3，肉眼不可见，
+# 但非 0 才能让 Windows 命中测试把鼠标事件交给挂件，边缘才拉得到）
+img = trans._root.grab().toImage()
+left_px = img.pixelColor(2, trans._root.height() // 2)
+assert 0 < left_px.alpha() <= 8, \
+    f"透明模式面板留白处应是隐形命中底(alpha 个位数): alpha={left_px.alpha()} {left_px.name()}"
+# 透明模式下左右边缘热区仍然生效：悬停变双向箭头、拖右边缘加宽
+rx, ry = trans.x(), trans.y()
+_send(trans._root, QEvent.Type.MouseMove,
+      QPointF(rx + 3, ry + 60), Qt.MouseButton.NoButton)
+assert trans._root.cursor().shape() == Qt.CursorShape.SizeHorCursor, \
+    "透明模式悬停左边缘未显示左右双向箭头"
+tw0 = trans.width()
+rpt = QPointF(rx + tw0 - 3, ry + 60)
+_send(trans._root, QEvent.Type.MouseButtonPress, rpt)
+_send(trans._root, QEvent.Type.MouseMove, rpt + QPointF(70, 0))
+app.processEvents()
+assert trans.width() == tw0 + 70, \
+    f"透明模式右边缘拖不动: {trans.width()} vs {tw0 + 70}"
+_send(trans._root, QEvent.Type.MouseButtonRelease, rpt + QPointF(70, 0),
+      Qt.MouseButton.NoButton)
+app.processEvents()
+assert board_store.get_width() == tw0 + 70, "透明模式拉出的宽度未落盘"
+board_store.set_width(None)
+trans._custom_width = None
+trans._rebuild()
+app.processEvents()
+# 卡片区域仍是不透明/半透明可见的（alpha > 0）；卡片坐标转成根面板坐标
+card_tl = card.mapTo(trans._root, QPoint(0, 0))
+card_px = img.pixelColor(card_tl.x() + card.width() // 2, card_tl.y() + 12)
+assert card_px.alpha() > 0, "透明模式卡片不该整块消失"
+
+# 30c. 切回主题色 / 自定义色：恢复实色面板底；切回透明又生效
+trans.set_bg(None)
+app.processEvents()
+assert not trans.palette.is_transparent
+assert "rgba(0, 0, 0, 2)" not in trans._root.styleSheet()
+trans.set_bg("#20242c")
+app.processEvents()
+assert trans.palette.window_bg == "#20242c"
+assert "#20242c" in trans._root.styleSheet()
+trans.set_bg(BG_TRANSPARENT)
+app.processEvents()
+assert "rgba(0, 0, 0, 2)" in trans._root.styleSheet()
+
+# 30d. 透明模式下切主题（retheme）：仍保持透明，卡片玻璃色按新主题重算
+apply_theme("dark")
+trans.retheme()
+app.processEvents()
+assert trans.palette.is_transparent
+assert "rgba(0, 0, 0, 2)" in trans._root.styleSheet()
+dark_card_qss = trans._cards[devs[0].did].styleSheet()
+assert "rgba(" in dark_card_qss
+# 折叠态透明模式：横条仍是玻璃底 + 状态点正常
+trans._collapse()
+app.processEvents()
+assert "rgba(" in trans._bar.styleSheet() and trans.collapsed
+trans._expand()
+apply_theme("light")
+trans.retheme()
+app.processEvents()
+assert "rgba(" in trans._cards[devs[0].did].styleSheet()
+assert trans._cards[devs[0].did].styleSheet() != dark_card_qss, \
+    "透明模式切主题后卡片玻璃色未重算"
+
+# 30e. 管理对话框：新增「透明」选项，可选中/取消，提示文案同步
+dlg_bg = BoardManagerDialog(devs[:3], None)
+assert dlg_bg._bg_transparent_chip.text() == "透明"
+dlg_bg._choose_bg(BG_TRANSPARENT)
+assert board_store.get_bg() == BG_TRANSPARENT
+assert dlg_bg._bg_transparent_chip.isChecked(), "选透明后透明选项未勾选"
+assert "透明" in dlg_bg._bg_hint.text()
+assert not dlg_bg._bg_chips[0].isChecked(), "透明模式下不应同时勾选跟随主题"
+dlg_bg._choose_bg(None)
+assert not dlg_bg._bg_transparent_chip.isChecked(), "切回跟随主题后透明选项未取消"
+assert dlg_bg._bg_chips[0].isChecked() and dlg_bg._bg_hint.text() == "跟随主题"
+dlg_bg.close()
+dlg_bg.deleteLater()
+
+trans.hide()
+trans.deleteLater()
+board_store.set_bg(None)
+apply_theme("dark")
+app.processEvents()
+print("30. 透明背景（面板全透明 / 卡片磨砂 / 随主题换玻璃色 / 对话框选项 / 存取校验）OK")
+
+# ---------- 31. 标题行抓握：按钮也能拖窗口，窄挂件可回到 168 ----------
+# 用户反馈：窄挂件里 5 个按钮占满标题行，拖动要很精细地找缝按；但为了好拖
+# 把最小宽抬到 232 又太宽了。现在最小宽回到 168（单列卡片宽与多列一致），
+# 标题行每个工具按钮都支持「按住拖动 = 移动窗口，原地松开 = 按钮功能」，
+# 同时宽屏时标题与按钮之间仍尽量保留 48px 空白抓握区。
+board_store.set_locked(False)
+board_store.set_columns(3)
+board_store.set_width(120)          # 低于最小宽 → 渲染时被抬到 _MIN_BOARD_WIDTH
+board_store.set_collapsed(False)
+board_store.save_devices([f"d{i}" for i in range(5)])
+board_store.save_scenes([])
+board_store.save_order([])
+grip_board = WidgetsBoard(svc, jobs, None)
+grip_board.set_devices(devs[:5], {d.did: True for d in devs[:5]})
+grip_board.show()
+app.processEvents()
+assert grip_board.width() == _MIN_BOARD_WIDTH == 168, \
+    f"最小宽度应回到单列自动宽 168: {grip_board.width()}"
+assert grip_board._grid_cols == 1
+# 31a. 最窄时标题隐藏，按钮组占满标题行——但按住任意工具按钮拖动都能移动窗口
+toolbar_x = grip_board._toolbar.mapTo(grip_board._handle, QPoint(0, 0)).x()
+assert grip_board._title.isHidden(), "最窄宽度下标题应隐藏"
+assert toolbar_x <= 15, f"最窄宽度下标题行应由按钮组占满: toolbar_x={toolbar_x}"
+grip_board.move(200, 300)
+app.processEvents()
+btn = grip_board._lock_toggle
+btn_global = btn.mapToGlobal(QPoint(11, 11))
+bx, by = grip_board.x(), grip_board.y()
+_send(btn, QEvent.Type.MouseButtonPress, btn_global)
+_send(btn, QEvent.Type.MouseMove, btn_global + QPoint(-30, -16))
+app.processEvents()
+assert (grip_board.x(), grip_board.y()) == (bx - 30, by - 16), \
+    f"按住工具按钮拖动窗口无效: ({bx},{by}) -> ({grip_board.x()},{grip_board.y()})"
+_send(btn, QEvent.Type.MouseButtonRelease, btn_global + QPoint(-30, -16),
+      Qt.MouseButton.NoButton)
+app.processEvents()
+assert grip_board._btn_drag_state is None, "拖动结束后按钮拖动状态未清"
+assert not grip_board.is_locked(), "拖动工具按钮不应误触发按钮功能（锁定）"
+# 原地单击工具按钮仍照常生效（QTest 走真实按钮事件链）
+QTest.mouseClick(grip_board._collapse_btn, Qt.MouseButton.LeftButton)
+app.processEvents()
+assert grip_board.collapsed, "单击工具按钮应仍触发原功能（收起）"
+grip_board._expand()
+app.processEvents()
+assert not grip_board.is_locked(), "此前的拖动不应改变锁定状态"
+
+# 31b. 拖宽后标题出现，且标题与按钮组之间始终保留 >= 44px 抓握空白
+grip_board._custom_width = 300
+grip_board._rebuild()
+app.processEvents()
+assert not grip_board._title.isHidden(), "300 宽应能显示标题"
+toolbar_x = grip_board._toolbar.mapTo(grip_board._handle, QPoint(0, 0)).x()
+title_right = grip_board._title.x() + max(grip_board._title.width(), 0)
+assert toolbar_x - title_right >= 44, \
+    f"标题与按钮组之间抓握空白不足: 标题右缘 {title_right}，按钮组 x={toolbar_x}"
+grip_board._custom_width = 362
+grip_board._rebuild()
+app.processEvents()
+toolbar_x = grip_board._toolbar.mapTo(grip_board._handle, QPoint(0, 0)).x()
+title_right = grip_board._title.x() + grip_board._title.width()
+assert toolbar_x - title_right >= 44, \
+    f"362 宽下标题与按钮组之间抓握空白不足: {toolbar_x - title_right}px"
+
+# 31c. 按钮组容器自身（按钮之间的缝）也归标题行：按住能拖窗口、单击能收起
+grip_board.move(200, 200)
+app.processEvents()
+gap_local = QPoint(24, 11)          # 锁定与置顶按钮之间的 4px 缝
+gap_global = grip_board._toolbar.mapToGlobal(gap_local)
+bx, by = grip_board.x(), grip_board.y()
+_send(grip_board._toolbar, QEvent.Type.MouseButtonPress, gap_global)
+_send(grip_board._toolbar, QEvent.Type.MouseMove, gap_global + QPoint(-24, -18))
+app.processEvents()
+assert (grip_board.x(), grip_board.y()) == (bx - 24, by - 18), \
+    f"按住按钮组缝隙拖动无效: ({bx},{by}) -> ({grip_board.x()},{grip_board.y()})"
+_send(grip_board._toolbar, QEvent.Type.MouseButtonRelease,
+      gap_global + QPoint(-24, -18), Qt.MouseButton.NoButton)
+app.processEvents()
+assert not grip_board.collapsed, "拖动按钮组缝隙不应触发收起"
+gap_global = grip_board._toolbar.mapToGlobal(gap_local)
+_send(grip_board._toolbar, QEvent.Type.MouseButtonPress, gap_global)
+_send(grip_board._toolbar, QEvent.Type.MouseButtonRelease, gap_global,
+      Qt.MouseButton.NoButton)
+app.processEvents()
+assert grip_board.collapsed, "单击按钮组缝隙应像单击标题行一样收起"
+grip_board._expand()
+app.processEvents()
+
+grip_board.hide()
+grip_board.deleteLater()
+board_store.set_width(None)
+board_store.set_columns(3)
+app.processEvents()
+print("31. 标题行拖动（最小宽回到 168 / 按钮可拖窗口不误触 / 标题与按钮间留 44px / 按钮缝可拖可收起）OK")
+
+# ---------- 32. 贴边自动隐藏（类 QQ 贴边） ----------
+# 需求：挂件拖到屏幕左/右边缘后自动缩到屏外，只在边缘留一条细指示条；
+# 鼠标移到屏幕边缘对应高度时滑出来，移开鼠标一小会儿再缩回去。
+board_store.set_locked(False)
+board_store.set_columns(3)
+board_store.set_width(None)
+board_store.set_collapsed(False)
+board_store.set_bg(BG_TRANSPARENT)
+board_store.set_edge_hide(True)
+board_store.save_devices([f"d{i}" for i in range(5)])
+board_store.save_scenes([])
+board_store.save_order([])
+edge_board = WidgetsBoard(svc, jobs, None)
+edge_board.set_devices(devs[:5], {d.did: True for d in devs[:5]})
+edge_board.show()
+edge_board.move(0, 100)             # 贴左边缘
+app.processEvents()
+QCursor.setPos(700, 700)            # 鼠标在面板外
+edge_board._sync_edge_dock()
+app.processEvents()
+geo = edge_board._screen_available_geo()
+assert edge_board._edge_side == "left", \
+    f"贴左边缘未识别: {edge_board._edge_side}"
+assert edge_board.x() == geo.left(), f"贴边未吸附到屏幕左边: x={edge_board.x()}"
+assert edge_board._edge_hidden is False
+assert edge_board._edge_hide_timer.isActive(), "贴边后鼠标在外应开始缩回倒计时"
+assert edge_board._edge_tab.isHidden(), "未缩回时不应显示贴边指示条"
+
+# 32a. 缩回屏外：只留一条细缝 + 指示条，落盘几何仍是完整可见的贴边位置
+edge_board._edge_hide_timer.stop()
+edge_board._enter_edge_hidden(animate=False)
+app.processEvents()
+assert edge_board._edge_hidden is True
+assert edge_board.x() == geo.left() - edge_board.width() + _EDGE_PEEK_W, \
+    f"隐藏位置不对: x={edge_board.x()}"
+assert edge_board._edge_tab.isVisible(), "隐藏后应显示贴边指示条"
+assert edge_board._edge_tab.x() == edge_board.width() - _EDGE_PEEK_W + 1, \
+    f"指示条未落在屏幕边缘细缝里: tab.x={edge_board._edge_tab.x()}"
+assert edge_board._edge_peek_timer.isActive(), "隐藏后应开始轮询鼠标是否贴边"
+assert board_store.get_geometry()[0] == geo.left(), \
+    f"隐藏后落盘位置被写成了屏外: {board_store.get_geometry()}"
+
+# 32b. 鼠标贴到屏幕边缘对应高度才触发；不在边缘或不在面板高度内不触发
+assert edge_board._edge_trigger_hit(QPoint(geo.left() + 1, edge_board.y() + 50))
+assert not edge_board._edge_trigger_hit(QPoint(geo.left() + 40, edge_board.y() + 50))
+assert not edge_board._edge_trigger_hit(
+    QPoint(geo.left() + 1, edge_board.y() - 100))
+QCursor.setPos(geo.left() + 1, edge_board.y() + 40)
+edge_board._show_from_edge(animate=False)
+app.processEvents()
+assert edge_board._edge_hidden is False
+assert edge_board.x() == geo.left(), f"滑出后未回到贴边可见位置: x={edge_board.x()}"
+assert edge_board._edge_tab.isHidden() and not edge_board._edge_peek_timer.isActive()
+assert board_store.get_geometry()[0] == geo.left()
+
+# 32c. 右边缘贴边：识别 / 吸附 / 缩回留右下角细缝 / 触发 / 滑回
+edge_board.move(geo.left() + geo.width() - edge_board.width(), 100)
+app.processEvents()
+QCursor.setPos(200, 700)
+edge_board._sync_edge_dock()
+app.processEvents()
+assert edge_board._edge_side == "right", \
+    f"贴右边缘未识别: {edge_board._edge_side}"
+assert edge_board.x() + edge_board.width() == geo.left() + geo.width(), \
+    "右贴边未对齐到屏幕右边"
+edge_board._edge_hide_timer.stop()
+edge_board._enter_edge_hidden(animate=False)
+app.processEvents()
+assert edge_board.x() == geo.left() + geo.width() - _EDGE_PEEK_W, \
+    f"右贴边隐藏位置不对: x={edge_board.x()}"
+assert edge_board._edge_tab.x() == 1, "右侧指示条应在窗口最左的可见细缝"
+assert edge_board._edge_trigger_hit(
+    QPoint(geo.left() + geo.width() - 1, edge_board.y() + 50))
+assert not edge_board._edge_trigger_hit(
+    QPoint(geo.left() + geo.width() - 20, edge_board.y() + 50))
+edge_board._show_from_edge(animate=False)
+app.processEvents()
+assert edge_board.x() + edge_board.width() == geo.left() + geo.width()
+
+# 32d. 鼠标离开贴边面板 → 延时缩回；回到面板内取消倒计时
+QCursor.setPos(200, 700)
+edge_board.leaveEvent(QEvent(QEvent.Type.Leave))
+assert edge_board._edge_hide_timer.isActive(), "鼠标离开贴边面板后未开始缩回倒计时"
+QCursor.setPos(geo.left() + edge_board.width() // 2,
+               edge_board.y() + edge_board.height() // 2)
+edge_board.enterEvent(
+    QEnterEvent(QPointF(5, 5), QPointF(5, 5), QPointF(5, 5)))
+assert not edge_board._edge_hide_timer.isActive(), "鼠标回到面板内应取消缩回"
+
+# 32e. 拖离边缘：解除贴边，不再缩回
+edge_board.move(200, 150)
+app.processEvents()
+QCursor.setPos(700, 700)
+edge_board._sync_edge_dock()
+app.processEvents()
+assert edge_board._edge_side is None and not edge_board._edge_hide_timer.isActive()
+assert edge_board._edge_tab.isHidden()
+
+# 32f. 隐藏中关闭贴边开关：立即回到可见位置、停掉定时器、恢复普通层级
+edge_board.move(0, 100)
+app.processEvents()
+QCursor.setPos(700, 700)
+edge_board._sync_edge_dock()
+edge_board._edge_hide_timer.stop()
+edge_board._enter_edge_hidden(animate=False)
+app.processEvents()
+assert edge_board._edge_hidden and edge_board._edge_peek_timer.isActive()
+edge_board.set_edge_hide(False)
+app.processEvents()
+assert edge_board._edge_hide_enabled is False and board_store.get_edge_hide() is False
+assert edge_board._edge_hidden is False and edge_board._edge_side is None
+assert edge_board.x() == geo.left(), \
+    f"关闭贴边后未回到可见位置: x={edge_board.x()}"
+assert not edge_board._edge_peek_timer.isActive()
+assert not edge_board._edge_hide_timer.isActive()
+assert edge_board._edge_tab.isHidden()
+
+# 32g. 落盘与右键菜单：新实例读取 edge_hide；菜单项可勾选切换
+board_store.set_edge_hide(True)
+edge_reborn = WidgetsBoard(svc, jobs, None)
+assert edge_reborn._edge_hide_enabled is True, "新实例未读取 edge_hide 设置"
+acts = edge_reborn._build_context_menu().actions()
+edge_acts = [a for a in acts if a.text() == "贴边自动隐藏"]
+assert len(edge_acts) == 1, f"右键菜单缺少贴边自动隐藏项: {[a.text() for a in acts]}"
+assert edge_acts[0].isCheckable() and edge_acts[0].isChecked()
+edge_acts[0].setChecked(False)
+app.processEvents()
+assert board_store.get_edge_hide() is False
+assert edge_reborn._edge_hide_enabled is False
+edge_reborn.deleteLater()
+edge_board.hide()
+edge_board.deleteLater()
+board_store.set_edge_hide(False)
+board_store.set_bg(None)
+board_store.set_width(None)
+board_store.set_columns(3)
+app.processEvents()
+print("32. 贴边自动隐藏（左右贴边吸附 / 缩回留指示条 / 边缘触发滑出 / 离开延时缩回 / 拖离解除 / 开关落盘 / 右键菜单）OK")
+
 # ---------- 收尾：清运行数据 ----------
 win._all_devices = []
 win._force_quit = True
@@ -1405,6 +2156,7 @@ win.close()
 jobs.shutdown()
 board_store.save_devices([])
 board_store.set_columns(3)
+board_store.set_width(None)
 board_store.set_opacity(0.92)
 board_store.set_collapsed(False)
 board_store.set_enabled(False)

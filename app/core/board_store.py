@@ -14,12 +14,15 @@ Board 是"常驻抬眼即用"，两者设备诉求不同（Board 放常开的灯
     columns  单排最多放几张设备卡片（1–9）
     opacity  窗口透明度（0.30–1.00，拖动滑块时实时写入）
     geom     窗口位置与宽高，恢复上次摆放
+    width    自定义展开态宽度（px）；None = 按列数自动（默认）
     collapsed 折叠为细横条的开关
     bg       背景色（"#rrggbb"）；None = 跟随主题
     topmost  窗口是否置顶（默认 False：与普通窗口一样会被别的窗口盖住）
     scenes   场景快照（scene_id/name/home_id/home_name），与 devices 并列
     order    设备与场景的混排顺序，元素 {"type":"device|scene","id":...}
     locked   是否锁定（锁定后隐藏标题栏、禁止拖动、形态固定）
+    edge_hide 贴边自动隐藏：贴住屏幕左/右边缘时滑到屏外只留指示条，
+              鼠标移到屏幕边缘对应高度再滑出（默认开启，类 QQ 贴边）
 """
 
 import re
@@ -31,8 +34,12 @@ _FILENAME = "board.json"
 
 _OPACITY_MIN, _OPACITY_MAX = 0.30, 1.00
 _COLUMN_MIN, _COLUMN_MAX = 1, 9
+# 自定义宽度只做粗校验（真正的上下限由挂件按当前屏幕算）；越界或非法按"自动"处理
+_WIDTH_MIN, _WIDTH_MAX = 120, 10000
 # 只接受 #rrggbb：写盘的值一律来自取色器或预设色板，格式不对按"跟随主题"处理
 _BG_PATTERN = re.compile(r"^#[0-9a-fA-F]{6}$")
+# 透明背景：不铺面板底色，只保留半透明磨砂卡片（露出桌面壁纸）
+BG_TRANSPARENT = "transparent"
 # 场景快照字段：与 tray_store 保持一致，执行只认 scene_id/home_id
 _SCENE_KEYS = ("scene_id", "name", "home_id", "home_name")
 
@@ -48,6 +55,8 @@ def _empty() -> dict:
         "columns": 3,
         "opacity": 0.92,
         "geom": None,   # [x, y, w, h]
+        # 自定义宽度：拖动挂件左右边缘改出来的宽度（None = 按列数自动）
+        "width": None,
         "collapsed": False,
         # None = 跟随主题（默认，与 0.3.1 之前的行为一致）
         "bg": None,
@@ -58,6 +67,8 @@ def _empty() -> dict:
         "order": [],
         # 锁定：隐藏标题栏 + 禁止拖动 + 形态固定，默认关
         "locked": False,
+        # 贴边自动隐藏（类 QQ 贴边）：默认开启，右键菜单可关
+        "edge_hide": True,
     }
 
 
@@ -170,6 +181,38 @@ def set_geometry(x: int, y: int, w: int, h: int) -> None:
     _write_raw(raw)
 
 
+def get_width() -> int | None:
+    """自定义展开态宽度（px）；None = 按列数自动，格式不对同样按自动处理。"""
+    value = _read_raw().get("width")
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        px = int(value)
+    except (TypeError, ValueError):
+        return None
+    return px if _WIDTH_MIN <= px <= _WIDTH_MAX else None
+
+
+def set_width(value: int | None) -> None:
+    """写入自定义宽度；None 清掉自定义、回到按列数自动。值没变时不写盘。"""
+    raw = _read_raw()
+    if value is None:
+        if raw.get("width") is None:
+            return
+        raw["width"] = None
+    else:
+        try:
+            px = int(value)
+        except (TypeError, ValueError):
+            return
+        if not (_WIDTH_MIN <= px <= _WIDTH_MAX):
+            return
+        if raw.get("width") == px:
+            return
+        raw["width"] = px
+    _write_raw(raw)
+
+
 def get_collapsed() -> bool:
     """是否处于折叠（细横条）状态。"""
     return bool(_read_raw().get("collapsed", False))
@@ -197,12 +240,14 @@ def set_enabled(value: bool) -> None:
 
 
 def get_bg() -> str | None:
-    """挂件背景色；None 表示跟随主题（默认）。
+    """挂件背景色；None 表示跟随主题（默认），BG_TRANSPARENT 表示透明背景。
 
-    只认 `#rrggbb`，非法值（手工改坏、旧版本遗留）一律当作跟随主题，
-    不让一个坏字符串把挂件刷成透明或全黑。
+    只认 `#rrggbb` 与 `transparent`，非法值（手工改坏、旧版本遗留）一律
+    当作跟随主题，不让一个坏字符串把挂件刷成透明或全黑。
     """
     value = _read_raw().get("bg")
+    if isinstance(value, str) and value.lower() == BG_TRANSPARENT:
+        return BG_TRANSPARENT
     if isinstance(value, str) and _BG_PATTERN.match(value):
         return value.lower()
     return None
@@ -212,6 +257,8 @@ def set_bg(value: str | None) -> None:
     raw = _read_raw()
     if value is None:
         raw["bg"] = None
+    elif isinstance(value, str) and value.lower() == BG_TRANSPARENT:
+        raw["bg"] = BG_TRANSPARENT
     elif isinstance(value, str) and _BG_PATTERN.match(value):
         raw["bg"] = value.lower()
     else:
@@ -313,4 +360,15 @@ def get_locked() -> bool:
 def set_locked(value: bool) -> None:
     raw = _read_raw()
     raw["locked"] = bool(value)
+    _write_raw(raw)
+
+
+def get_edge_hide() -> bool:
+    """是否启用贴边自动隐藏（类 QQ 贴边）；默认 True。"""
+    return bool(_read_raw().get("edge_hide", True))
+
+
+def set_edge_hide(value: bool) -> None:
+    raw = _read_raw()
+    raw["edge_hide"] = bool(value)
     _write_raw(raw)
